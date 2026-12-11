@@ -1,0 +1,35 @@
+# CLAUDE.md
+
+Clear Ear：Android 聽力輔助實驗程式（Java、無第三方依賴、minSdk 26 / targetSdk 35）。
+麥克風收音 → DSP（高通、三段 EQ、增益、壓縮、±0.25 FS 限幅）→ 耳機輸出。
+
+## 必讀文件
+- `docs/進度日誌.md` — **每次開工先讀最新一筆**（含下次開工順序）；每次收工前由主管更新。
+- `docs/backlog.md` — 待辦與優先序，狀態隨進度即時更新。
+- `docs/系統規格書.md` — 系統行為的唯一契約（As-Built）。
+- `docs/團隊守則.md` — 團隊編制、安全紅線、Definition of Done。**所有變更一律遵守。**
+
+## 團隊派工（.claude/agents/）
+- `android-platform`：MainActivity / HearingService / Manifest / Gradle。
+- `audio-dsp`：AudioEngine / AudioProcessor——**唯一**可修改音訊路徑的角色。
+- `test-engineer`：tests/、建置與回歸驗證。
+- `safety-reviewer`：唯讀守門員；觸及音訊路徑、音量、路由、權限的變更合併前**強制**審查。
+- `docs-keeper`：README / docs 與程式碼同步。
+- `hearing-health-advisor`：聽力健康顧問（唯讀諮詢）；新功能構想、DSP 參數預設值、涉聽力/健康的文字，**先**諮詢其出具醫療器材邊界判定與科學意見；判定「越界」的構想未經主管裁決不得開發。顧問意見不取代 safety-reviewer 的工程審查。
+- `ux-designer`：UI/UX 與視覺設計師（兼無障礙把關）；介面變更先出設計規格（`docs/design/`，含 WCAG 對比與 TalkBack 檢核），實作仍由 android-platform 執行，設計師驗收。不寫 Java。
+- `release-engineer`：建置與發佈工程師；release buildType/簽章流程/R8、CI（.github/workflows/）、版本號與 tag、發佈前檢查清單（docs/release/）。keystore 與密碼絕不入版控，正式金鑰由使用者本人持有。不寫應用邏輯。
+
+## 安全紅線（摘要，全文見團隊守則 §2）
+1. 路由確認前只准寫入靜音。
+2. ±0.25 FS 硬限幅不得移除、放寬、繞過。
+3. 斷線/路由變更/焦點喪失必須停止並 flush。
+4. 主迴圈路由驗證與 trackLock 寫入綁定不得拆解。
+5. 無網路、不錄存、廣播限本套件。
+紅線測試（限幅輸出 ≤ 8192）不得刪除或弱化。
+
+## 建置與測試
+- 建置：`gradlew.bat assembleDebug`（JDK 17）。
+- JVM 測試：
+  `javac -d build/test-classes app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/AudioProcessorTest.java`
+  `java -cp build/test-classes com.clearear.AudioProcessorTest`
+- 藍牙、路由時序、實際音量無法在模擬器驗證——報告中明列「需實機驗證」。

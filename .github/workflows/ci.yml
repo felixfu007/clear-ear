@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-redline-test:
+    name: assembleDebug + 紅線測試
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle (含快取)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK (compileSdk 35)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;34.0.0 platform-tools'
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug
+
+      - name: 紅線測試（硬限幅輸出 ≤ 8192）
+        run: |
+          mkdir -p build/test-classes
+          javac -d build/test-classes app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/AudioProcessorTest.java
+          java -cp build/test-classes com.clearear.AudioProcessorTest
