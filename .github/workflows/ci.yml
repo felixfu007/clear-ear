@@ -12,6 +12,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
 
       - name: Set up JDK 17 (Temurin)
         uses: actions/setup-java@v4
@@ -35,3 +37,29 @@ jobs:
           mkdir -p build/test-classes
           javac -d build/test-classes app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/AudioProcessorTest.java
           java -cp build/test-classes com.clearear.AudioProcessorTest
+
+  build-release:
+    name: assembleRelease（R8）
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle (含快取)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK (compileSdk 35)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;34.0.0 platform-tools'
+
+      - name: Build release APK (R8)
+        run: ./gradlew assembleRelease
