@@ -33,6 +33,7 @@ public final class HearingService extends Service {
     private volatile int generation;
     private boolean debugBuild;
     private String stopMessage;
+    private boolean destroyed;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -45,6 +46,19 @@ public final class HearingService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (stopping && engine == null) {
+            // A previous (destroyed) instance's engine is still finishing. A start
+            // request may have come from startForegroundService(); satisfy the
+            // startForeground() contract before stopping so the platform does not
+            // raise a "did not call startForeground" crash. ACTION_STOP always
+            // arrives through plain startService() and needs no foreground.
+            if (intent == null || !ACTION_STOP.equals(intent.getAction())) {
+                try {
+                    startForeground(NOTIFICATION_ID, notification());
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                } catch (SecurityException | IllegalStateException ignored) {
+                    // Nothing was started; stopping below is still correct.
+                }
+            }
             stopSelfResult(startId);
             return START_NOT_STICKY;
         }
@@ -84,7 +98,12 @@ public final class HearingService extends Service {
             }
 
             @Override public void onStopped(String reason) {
-                if (currentGeneration == generation) completeEngineStop(reason);
+                onStopped(reason, NoiseSuppressorController.Failure.NONE);
+            }
+
+            @Override public void onStopped(String reason,
+                    NoiseSuppressorController.Failure nsFailure) {
+                if (currentGeneration == generation) completeEngineStop(reason, nsFailure);
             }
         });
         engine.start();
@@ -131,25 +150,23 @@ public final class HearingService extends Service {
         completeFinish(message);
     }
 
-    private void completeEngineStop(String reason) {
+    private void completeEngineStop(String reason, NoiseSuppressorController.Failure nsFailure) {
+        if (nsFailure == null) nsFailure = NoiseSuppressorController.Failure.NONE;
         String message = stopping && stopMessage != null ? stopMessage : reason;
-        if (isNoiseSuppressionFailure(reason)) {
-            noiseSuppressionStatus = reason.contains("不支援")
+        if (nsFailure != NoiseSuppressorController.Failure.NONE) {
+            noiseSuppressionStatus = nsFailure == NoiseSuppressorController.Failure.UNSUPPORTED
                     ? "此裝置不支援 NoiseSuppressor；本次未啟用。"
                     : "NoiseSuppressor 無法建立或確認；本次測試未啟用。"
                     + "請停止服務並關閉測試開關，再開始一般收音。";
-            // Keep the test failure in its dedicated UI field; do not replace the
-            // ordinary service status with an audio-engine diagnostic.
-            message = stopping && stopMessage != null ? stopMessage : "已停止。";
+            // The dedicated test field carries the fixed spec wording; the ordinary
+            // status keeps a stop prefix and still appends the engine's original
+            // reason so diagnostics and any cleanup failures remain visible.
+            String base = stopping && stopMessage != null ? stopMessage : "已停止。";
+            message = reason != null ? base + " " + reason : base;
         } else if (stopping && stopMessage != null && reason != null) {
             message = stopMessage + " " + reason;
         }
         completeFinish(message == null ? "已停止。" : message);
-    }
-
-    private boolean isNoiseSuppressionFailure(String reason) {
-        return reason != null && (reason.contains("NoiseSuppressor")
-                || reason.contains("麥克風音訊工作階段"));
     }
 
     private void completeFinish(String message) {
@@ -164,13 +181,21 @@ public final class HearingService extends Service {
         stopping = false;
         stopMessage = null;
         publish(message);
+        // After onDestroy the platform has already torn down the foreground state;
+        // a late engine callback must still release focus and reset the shared
+        // flags above, but must not touch this dead instance's service lifecycle.
+        if (destroyed) return;
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
 
     @Override public void onDestroy() {
+        // finish() always calls engine.stop() synchronously (pause + flush) when an
+        // engine exists; focus is abandoned later by completeFinish() once the
+        // engine's guaranteed onStopped callback arrives on the main thread.
         if (engine != null || (active && !stopping)) finish("已停止。");
         else if (starting && !stopping) completeFinish("已停止。");
+        destroyed = true;
         super.onDestroy();
     }
 

@@ -36,6 +36,18 @@
 
 - [ ] 核對 `versionCode`、`versionName`、`applicationId` 與本次建置紀錄一致；任何對外版本符合「versionCode +1、語意化版本、annotated tag 一致」規則。
 - [ ] 檢視合併後 Manifest 與 APK 權限；確認沒有未核准的新增權限或元件匯出範圍變更。依目前規格核對 `RECORD_AUDIO`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MICROPHONE` 及選擇性的 `POST_NOTIFICATIONS`。
+- [ ] 確認 release 產物**不可除錯**：debug 專用功能（如 NoiseSuppressor 測試開關，見 `MainActivity`／`AudioEngine`）的 release 守門依賴 `ApplicationInfo.FLAG_DEBUGGABLE`，因此 `app/build.gradle` 的 `release` buildType 不得設定 `debuggable true`（或等效設定），Manifest 亦不得出現 `android:debuggable="true"`。以下列指令確認並記錄輸出（Git Bash，於 repo 根目錄；`assembleRelease` 之後）：
+  ```sh
+  SDK=/c/Users/felixfu007/AppData/Local/Android/Sdk   # 或 $ANDROID_HOME；路徑依本機而定
+  APK=app/build/outputs/apk/release/app-release-unsigned.apk
+  # (a) 設定面：release buildType 無 debuggable 設定（預期無輸出）
+  grep -n "debuggable" app/build.gradle
+  # (b) release merged manifest 無 debuggable（預期輸出 0）
+  grep -c "debuggable" app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml
+  # (c) 產物面：release APK 無 application-debuggable（預期印出 PASS）
+  "$SDK/build-tools/35.0.0/aapt" dump badging "$APK" | grep -q "application-debuggable" && echo "FAIL: debuggable" || echo "PASS: not debuggable"
+  ```
+  對照：同一指令對 `app/build/outputs/apk/debug/app-debug.apk` 應印出 FAIL（可用於確認指令本身有效）。任一項出現 debuggable 即停止放行，交由 `safety-reviewer` 重新審查 debug 專用功能的守門。
 - [ ] 確認沒有網路權限／網路存取、音訊錄存或上傳功能；確認 `allowBackup="false"`、服務非 exported、應用內廣播限於本套件。若程式、Manifest 或依賴使上述界線改變，停止並重新審查。
 - [ ] 核對安全警語及免責文字仍清楚呈現：實驗性質、非醫療器材、不能取代聽力檢查或專業助聽器、數位限幅不保證實際音壓安全、聲音不適立即停止，以及藍牙／系統緩衝延遲限制。
 - [ ] 使用的任何內部說明、測試邀請或介面文字均未加入聽力損失補償、治療、改善或聽力安全保證等公開宣稱。

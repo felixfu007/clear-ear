@@ -45,6 +45,15 @@ public final class AudioProcessorTest {
         testReleaseFailureOnSetupFailure();
         testSuccessfulSetup();
         testCleanupContinuesAfterFailure();
+        testSetupFailureKinds();
+        testReleaseAfterSuccessfulSetupIsNotSetupFailure();
+        testSetupExceptionRequiresConcreteFailure();
+        testCleanupLogsRuntimeFailures();
+        testBrokenLoggerDoesNotAbortCleanup();
+        testCleanupErrorIsRecordedAndRethrown();
+        testStopCallbackPostedWhenCleanupThrowsError();
+        testThenAlwaysKeepsPrimaryFailure();
+        testAppendIgnoresNull();
         System.out.println("AudioProcessor tests passed");
     }
 
@@ -120,6 +129,9 @@ public final class AudioProcessorTest {
         require(failure.getCause() == setupFailure, "release failure must not replace setup failure");
         require(failure.getMessage().contains("NoiseSuppressor 資源清理失敗。"),
                 "release failure must be reported");
+        require(failure.getCause().getSuppressed().length == 1
+                        && failure.getCause().getSuppressed()[0] == effect.releaseFailure,
+                "release exception must be retained as suppressed on the setup cause");
     }
 
     private static void testSuccessfulSetup() {
@@ -142,25 +154,210 @@ public final class AudioProcessorTest {
 
     private static void testCleanupContinuesAfterFailure() {
         StringBuilder order = new StringBuilder();
-        String failure = AudioCleanup.run(null, "first failure", () -> {
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        cleanup.run("first failure", () -> {
             order.append('1');
             throw new RuntimeException("first");
         });
-        failure = AudioCleanup.run(failure, "unused", () -> order.append('2'));
-        failure = AudioCleanup.run(failure, "third failure", () -> {
+        cleanup.run("unused", () -> order.append('2'));
+        cleanup.run("third failure", () -> {
             order.append('3');
             throw new RuntimeException("third");
         });
-        failure = AudioCleanup.run(failure, "unused", () -> order.append('4'));
+        cleanup.run("unused", () -> order.append('4'));
         require("1234".contentEquals(order), "all cleanup actions must run in order");
-        require("first failure third failure".equals(failure),
+        require("first failure third failure".equals(cleanup.message()),
                 "cleanup must retain and append failures without adding successful actions");
+        require(!cleanup.fatal(), "RuntimeExceptions must not mark cleanup as fatal");
+
+        AudioCleanup.Failures clean = new AudioCleanup.Failures(null);
+        clean.run("unused", () -> { });
+        require(clean.message() == null, "successful cleanup must report no failure");
     }
 
-    private static IllegalStateException expectSetupFailure(int session, FakeFactory factory) {
+    private static void testSetupFailureKinds() {
+        require(expectSetupFailure(0, new FakeFactory()).failure
+                        == NoiseSuppressorController.Failure.SETUP_FAILED,
+                "invalid session must be a setup failure");
+        FakeFactory unsupported = new FakeFactory();
+        unsupported.available = false;
+        require(expectSetupFailure(42, unsupported).failure
+                        == NoiseSuppressorController.Failure.UNSUPPORTED,
+                "unavailable effect must be reported as unsupported");
+        FakeFactory availabilityThrows = new FakeFactory();
+        availabilityThrows.availabilityFailure = new RuntimeException("x");
+        require(expectSetupFailure(42, availabilityThrows).failure
+                        == NoiseSuppressorController.Failure.SETUP_FAILED,
+                "availability exception must be a setup failure, not unsupported");
+        FakeFactory nullEffect = new FakeFactory();
+        nullEffect.effect = null;
+        require(expectSetupFailure(42, nullEffect).failure
+                        == NoiseSuppressorController.Failure.SETUP_FAILED,
+                "null effect must be a setup failure");
+        FakeFactory enableFails = new FakeFactory();
+        enableFails.effect.enableResult = -1;
+        require(expectSetupFailure(42, enableFails).failure
+                        == NoiseSuppressorController.Failure.SETUP_FAILED,
+                "enable failure must be a setup failure");
+    }
+
+    private static void testReleaseAfterSuccessfulSetupIsNotSetupFailure() {
+        // Mirrors AudioEngine: a successfully enabled effect is released through
+        // AudioCleanup.Failures; a release exception is recorded as a cleanup message,
+        // logged, and never surfaces as a SetupException.
+        FakeFactory factory = new FakeFactory();
+        NoiseSuppressorController.Effect effect = NoiseSuppressorController.createEnabled(42, 0, factory);
+        factory.effect.releaseFailure = new RuntimeException("release threw");
+        Throwable[] logged = new Throwable[1];
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures((message, error) -> logged[0] = error);
+        cleanup.run("NoiseSuppressor 資源清理失敗。", effect::release);
+        require(factory.effect.releaseCalls == 1, "release must be attempted");
+        require(logged[0] == factory.effect.releaseFailure
+                        && !(logged[0] instanceof NoiseSuppressorController.SetupException),
+                "release failure must be logged and must not be a SetupException");
+        require("NoiseSuppressor 資源清理失敗。".equals(cleanup.message()) && !cleanup.fatal(),
+                "release failure must be a non-fatal cleanup message with a full-width period");
+    }
+
+    private static void testSetupExceptionRequiresConcreteFailure() {
+        try {
+            new NoiseSuppressorController.SetupException(NoiseSuppressorController.Failure.NONE, "x");
+        } catch (IllegalArgumentException expected) {
+            return;
+        }
+        throw new AssertionError("SetupException must reject Failure.NONE");
+    }
+
+    private static void testCleanupLogsRuntimeFailures() {
+        RuntimeException thrown = new RuntimeException("boom");
+        String[] loggedMessage = new String[1];
+        Throwable[] loggedError = new Throwable[1];
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures((message, error) -> {
+            loggedMessage[0] = message;
+            loggedError[0] = error;
+        });
+        cleanup.run("清理失敗。", () -> {
+            throw thrown;
+        });
+        require("清理失敗。".equals(loggedMessage[0]) && loggedError[0] == thrown,
+                "swallowed cleanup exceptions must be logged with their cause");
+    }
+
+    private static void testBrokenLoggerDoesNotAbortCleanup() {
+        StringBuilder order = new StringBuilder();
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures((message, error) -> {
+            throw new RuntimeException("logger broken");
+        });
+        cleanup.run("first", () -> {
+            throw new RuntimeException("x");
+        });
+        cleanup.run("second", () -> order.append('2'));
+        require("2".contentEquals(order), "a throwing logger must not abort later cleanup");
+        require("first".equals(cleanup.message()), "failure must still be recorded");
+    }
+
+    private static void testCleanupErrorIsRecordedAndRethrown() {
+        Error thrown = new AssertionError("fatal");
+        Throwable[] logged = new Throwable[1];
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures((message, error) -> logged[0] = error);
+        boolean propagated = false;
+        try {
+            cleanup.run("致命清理錯誤。", () -> {
+                throw thrown;
+            });
+        } catch (AssertionError e) {
+            require(e == thrown, "the original Error must propagate unchanged");
+            propagated = true;
+        }
+        require(propagated, "Error must propagate out of cleanup");
+        require(cleanup.fatal(), "an escaped Error must mark cleanup as fatal");
+        require("致命清理錯誤。".equals(cleanup.message()), "the failing step must be recorded");
+        require(logged[0] == thrown, "the Error must be logged before propagating");
+    }
+
+    private static void testStopCallbackPostedWhenCleanupThrowsError() {
+        // Same nesting as AudioEngine.run(): inputs -> output (pause/flush) -> post stop callback.
+        StringBuilder order = new StringBuilder();
+        Error thrown = new AssertionError("input release died");
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        boolean propagated = false;
+        try {
+            AudioCleanup.thenAlways(
+                    () -> AudioCleanup.thenAlways(
+                            () -> {
+                                order.append('I');
+                                cleanup.run("輸入清理失敗。", () -> {
+                                    throw thrown;
+                                });
+                                order.append('x');
+                            },
+                            () -> {
+                                order.append('O');
+                                cleanup.run("輸出清理。", () -> order.append('f'));
+                            }),
+                    () -> order.append('P'));
+        } catch (AssertionError e) {
+            require(e == thrown, "cleanup Error must propagate unchanged after posting");
+            propagated = true;
+        }
+        require(propagated, "cleanup Error must not be swallowed");
+        require("IOfP".contentEquals(order),
+                "output pause/flush and the stop callback must run after an input cleanup Error");
+        require(cleanup.fatal() && "輸入清理失敗。".equals(cleanup.message()),
+                "the stop message must reflect the fatal cleanup step");
+
+        StringBuilder outputDies = new StringBuilder();
+        Error outputError = new AssertionError("output release died");
+        boolean outputPropagated = false;
+        try {
+            AudioCleanup.thenAlways(
+                    () -> AudioCleanup.thenAlways(() -> outputDies.append('I'), () -> {
+                        throw outputError;
+                    }),
+                    () -> outputDies.append('P'));
+        } catch (AssertionError e) {
+            require(e == outputError, "output cleanup Error must propagate unchanged");
+            outputPropagated = true;
+        }
+        require(outputPropagated && "IP".contentEquals(outputDies),
+                "the stop callback must be posted when output cleanup throws an Error");
+
+        StringBuilder okOrder = new StringBuilder();
+        AudioCleanup.thenAlways(() -> okOrder.append('1'), () -> okOrder.append('2'));
+        require("12".contentEquals(okOrder), "normal path must run both actions in order");
+    }
+
+    private static void testThenAlwaysKeepsPrimaryFailure() {
+        Error primary = new AssertionError("primary");
+        RuntimeException secondary = new RuntimeException("secondary");
+        boolean propagated = false;
+        try {
+            AudioCleanup.thenAlways(() -> {
+                throw primary;
+            }, () -> {
+                throw secondary;
+            });
+        } catch (AssertionError e) {
+            require(e == primary, "a failing always-action must not replace the primary Error");
+            require(e.getSuppressed().length == 1 && e.getSuppressed()[0] == secondary,
+                    "secondary failure must be kept as suppressed");
+            propagated = true;
+        }
+        require(propagated, "primary Error must propagate");
+    }
+
+    private static void testAppendIgnoresNull() {
+        require("a".equals(AudioCleanup.append("a", null)), "appending null must not add 'null'");
+        require("b".equals(AudioCleanup.append(null, "b")), "append to null must return the message");
+        require(AudioCleanup.append(null, null) == null, "null + null must stay null");
+        require("a b".equals(AudioCleanup.append("a", "b")), "append must join with a space");
+    }
+
+    private static NoiseSuppressorController.SetupException expectSetupFailure(
+            int session, FakeFactory factory) {
         try {
             NoiseSuppressorController.createEnabled(session, 0, factory);
-        } catch (IllegalStateException expected) {
+        } catch (NoiseSuppressorController.SetupException expected) {
             return expected;
         }
         throw new AssertionError("NoiseSuppressor setup must fail for this scenario");

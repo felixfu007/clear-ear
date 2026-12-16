@@ -19,9 +19,24 @@ import java.util.concurrent.atomic.AtomicReference;
 final class AudioEngine {
     interface Listener {
         void onStarted();
+
+        /** Legacy callback; only invoked through the default two-argument overload. */
         void onStopped(String reason);
+
+        /**
+         * Always posted exactly once per engine run on the main thread, even when the
+         * audio thread dies with an {@link Error}. {@code noiseSuppressorFailure} is
+         * {@link NoiseSuppressorController.Failure#NONE} unless creating/enabling the
+         * NoiseSuppressor itself failed; release failures never set it.
+         */
+        default void onStopped(String reason, NoiseSuppressorController.Failure noiseSuppressorFailure) {
+            onStopped(reason);
+        }
     }
 
+    private static final String TAG = "ClearEarAudio";
+    private static final AudioCleanup.Logger CLEANUP_LOG =
+            (message, error) -> android.util.Log.w(TAG, message, error);
     private static final int RATE = 48000;
     private static final int FRAMES = 240;
     private final AudioManager manager;
@@ -109,11 +124,14 @@ final class AudioEngine {
 
     private void run() {
         String failure = null;
+        NoiseSuppressorController.Failure noiseSuppressorFailure = NoiseSuppressorController.Failure.NONE;
         try {
             if (!running) return;
             boolean noiseSuppressionRequested = controls.get().noiseSuppressionTestEnabled;
             if (noiseSuppressionRequested && !debugBuild) {
-                throw new IllegalStateException("NoiseSuppressor 內部測試只能在 Debug 版本使用。");
+                throw new NoiseSuppressorController.SetupException(
+                        NoiseSuppressorController.Failure.NOT_DEBUG_BUILD,
+                        "NoiseSuppressor 內部測試只能在 Debug 版本使用。");
             }
             output = findOutput(manager);
             microphone = findMic(manager);
@@ -200,6 +218,11 @@ final class AudioEngine {
                     if (written == 0) Thread.sleep(2);
                 }
             }
+        } catch (NoiseSuppressorController.SetupException e) {
+            // Typed: only creation/enabling failures land here, never release failures.
+            noiseSuppressorFailure = e.failure;
+            failure = e.getMessage() == null ? "NoiseSuppressor 無法建立或確認；本次測試未啟用。" : e.getMessage();
+            CLEANUP_LOG.log("NoiseSuppressor setup failed: " + e.failure, e);
         } catch (SecurityException e) {
             failure = "麥克風權限不足。";
         } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException e) {
@@ -209,58 +232,76 @@ final class AudioEngine {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             failure = "音訊處理已中斷。";
+        } catch (Error e) {
+            // Record a user-facing reason, then let the Error propagate unchanged.
+            failure = "音訊處理發生嚴重錯誤。";
+            throw e;
         } finally {
-            stop(null);
-            String cleanupFailure = null;
-            if (callbackRegistered) {
-                cleanupFailure = AudioCleanup.run(cleanupFailure,
-                        "音訊裝置監聽器清理失敗。",
-                        () -> manager.unregisterAudioDeviceCallback(deviceCallback));
-                callbackRegistered = false;
-            }
-            if (noiseSuppressor != null) {
-                cleanupFailure = AudioCleanup.run(cleanupFailure,
-                        "NoiseSuppressor 資源清理失敗.", noiseSuppressor::release);
-                noiseSuppressor = null;
-            }
-            AudioRecord currentRecorder = recorder;
-            if (currentRecorder != null) {
-                cleanupFailure = AudioCleanup.run(cleanupFailure,
-                        "麥克風路由監聽器清理失敗。",
-                        () -> currentRecorder.removeOnRoutingChangedListener(micRoutingListener));
-                cleanupFailure = AudioCleanup.run(cleanupFailure,
-                        "停止麥克風時發生錯誤。", () -> {
-                    if (currentRecorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                        currentRecorder.stop();
-                    }
-                });
-                cleanupFailure = AudioCleanup.run(cleanupFailure,
-                        "麥克風資源清理失敗。", currentRecorder::release);
-                recorder = null;
-            }
-            synchronized (trackLock) {
-                AudioTrack currentTrack = track;
-                if (currentTrack != null) {
-                    cleanupFailure = AudioCleanup.run(cleanupFailure,
-                            "輸出路由監聽器清理失敗。",
-                            () -> currentTrack.removeOnRoutingChangedListener(routingListener));
-                    cleanupFailure = AudioCleanup.run(cleanupFailure,
-                            "暫停音訊輸出時發生錯誤。", () -> {
-                        if (currentTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) currentTrack.pause();
-                    });
-                    cleanupFailure = AudioCleanup.run(cleanupFailure,
-                            "清除音訊緩衝時發生錯誤。", currentTrack::flush);
-                    cleanupFailure = AudioCleanup.run(cleanupFailure,
-                            "音訊輸出資源清理失敗。", currentTrack::release);
-                    track = null;
-                }
-            }
-            if (cleanupFailure != null) {
-                failure = AudioCleanup.append(failure, cleanupFailure);
-            }
-            String message = AudioCleanup.append(failure, stopReason);
-            main.post(() -> listener.onStopped(message));
+            final String runFailure = failure;
+            final NoiseSuppressorController.Failure setupFailure = noiseSuppressorFailure;
+            final AudioCleanup.Failures cleanup = new AudioCleanup.Failures(CLEANUP_LOG);
+            // Nesting guarantees: (1) output pause/flush/release is attempted even if
+            // input cleanup throws an Error; (2) onStopped is posted even if any cleanup
+            // step throws an Error. The Error itself still propagates afterwards.
+            AudioCleanup.thenAlways(
+                    () -> AudioCleanup.thenAlways(
+                            () -> releaseInputs(cleanup),
+                            () -> releaseOutput(cleanup)),
+                    () -> postStopped(runFailure, cleanup, setupFailure));
         }
+    }
+
+    /** Audio thread only. Stops output first (pause + flush), then releases inputs. */
+    private void releaseInputs(AudioCleanup.Failures cleanup) {
+        stop(null);
+        if (callbackRegistered) {
+            callbackRegistered = false;
+            cleanup.run("音訊裝置監聽器清理失敗。",
+                    () -> manager.unregisterAudioDeviceCallback(deviceCallback));
+        }
+        NoiseSuppressorController.Effect currentNoiseSuppressor = noiseSuppressor;
+        if (currentNoiseSuppressor != null) {
+            noiseSuppressor = null;
+            cleanup.run("NoiseSuppressor 資源清理失敗。", currentNoiseSuppressor::release);
+        }
+        AudioRecord currentRecorder = recorder;
+        if (currentRecorder != null) {
+            cleanup.run("麥克風路由監聽器清理失敗。",
+                    () -> currentRecorder.removeOnRoutingChangedListener(micRoutingListener));
+            cleanup.run("停止麥克風時發生錯誤。", () -> {
+                if (currentRecorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    currentRecorder.stop();
+                }
+            });
+            cleanup.run("麥克風資源清理失敗。", currentRecorder::release);
+            recorder = null;
+        }
+    }
+
+    /** Audio thread only. Pause + flush + release under trackLock. */
+    private void releaseOutput(AudioCleanup.Failures cleanup) {
+        synchronized (trackLock) {
+            running = false;
+            AudioTrack currentTrack = track;
+            if (currentTrack == null) return;
+            track = null;
+            cleanup.run("輸出路由監聽器清理失敗。",
+                    () -> currentTrack.removeOnRoutingChangedListener(routingListener));
+            cleanup.run("暫停音訊輸出時發生錯誤。", () -> {
+                if (currentTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) currentTrack.pause();
+            });
+            cleanup.run("清除音訊緩衝時發生錯誤。", currentTrack::flush);
+            cleanup.run("音訊輸出資源清理失敗。", currentTrack::release);
+        }
+    }
+
+    private void postStopped(String runFailure, AudioCleanup.Failures cleanup,
+            NoiseSuppressorController.Failure setupFailure) {
+        String message = AudioCleanup.append(runFailure, cleanup.message());
+        if (cleanup.fatal()) message = AudioCleanup.append(message, "音訊資源清理發生嚴重錯誤。");
+        message = AudioCleanup.append(message, stopReason);
+        final String reason = message;
+        main.post(() -> listener.onStopped(reason, setupFailure));
     }
 
     private void enableNoiseSuppressor(AudioRecord source) {
@@ -297,13 +338,14 @@ final class AudioEngine {
             running = false;
             AudioTrack current = track;
             if (current == null) return;
-            String stopFailure = null;
-            stopFailure = AudioCleanup.run(stopFailure, "暫停音訊輸出時發生錯誤。", () -> {
-                if (current.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) current.pause();
-            });
-            stopFailure = AudioCleanup.run(stopFailure, "清除音訊緩衝時發生錯誤。", current::flush);
-            if (stopFailure != null) {
-                stopReason = AudioCleanup.append(stopReason, stopFailure);
+            AudioCleanup.Failures stopFailures = new AudioCleanup.Failures(CLEANUP_LOG);
+            try {
+                stopFailures.run("暫停音訊輸出時發生錯誤。", () -> {
+                    if (current.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) current.pause();
+                });
+                stopFailures.run("清除音訊緩衝時發生錯誤。", current::flush);
+            } finally {
+                stopReason = AudioCleanup.append(stopReason, stopFailures.message());
             }
         }
     }
