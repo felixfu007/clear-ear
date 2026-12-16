@@ -30,6 +30,6 @@ Clear Ear：Android 聽力輔助實驗程式（Java、無第三方依賴、minSd
 ## 建置與測試
 - 建置：`gradlew.bat assembleDebug`（JDK 17）。
 - JVM 測試：
-  `javac -d build/test-classes app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/AudioProcessorTest.java`
+  `javac -encoding UTF-8 -d build/test-classes app/src/main/java/com/clearear/AudioProcessor.java app/src/main/java/com/clearear/AudioCleanup.java app/src/main/java/com/clearear/NoiseSuppressorController.java tests/com/clearear/AudioProcessorTest.java`
   `java -cp build/test-classes com.clearear.AudioProcessorTest`
 - 藍牙、路由時序、實際音量無法在模擬器驗證——報告中明列「需實機驗證」。

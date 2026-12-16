@@ -4,12 +4,19 @@ package com.clearear;
 final class AudioProcessor {
     static final class Controls {
         final float lowDb, midDb, highDb, gainDb;
+        final boolean noiseSuppressionTestEnabled;
 
         Controls(float lowDb, float midDb, float highDb, float gainDb) {
+            this(lowDb, midDb, highDb, gainDb, false);
+        }
+
+        Controls(float lowDb, float midDb, float highDb, float gainDb,
+                boolean noiseSuppressionTestEnabled) {
             this.lowDb = lowDb;
             this.midDb = midDb;
             this.highDb = highDb;
             this.gainDb = gainDb;
+            this.noiseSuppressionTestEnabled = noiseSuppressionTestEnabled;
         }
     }
 

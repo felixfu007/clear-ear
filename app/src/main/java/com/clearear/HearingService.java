@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -19,17 +20,23 @@ public final class HearingService extends Service {
     static final AtomicReference<AudioProcessor.Controls> CONTROLS =
             new AtomicReference<>(new AudioProcessor.Controls(0, 0, 4, 0));
     static volatile boolean active;
+    static volatile boolean starting;
+    static volatile boolean stopping;
     static volatile String status = "尚未啟動";
+    static volatile String noiseSuppressionStatus = "";
 
     private static final String CHANNEL = "hearing";
     private static final int NOTIFICATION_ID = 1;
     private AudioManager manager;
     private AudioFocusRequest focus;
     private AudioEngine engine;
-    private int generation;
+    private volatile int generation;
+    private boolean debugBuild;
+    private String stopMessage;
 
     @Override public void onCreate() {
         super.onCreate();
+        debugBuild = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         manager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         NotificationManager notifications = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         notifications.createNotificationChannel(new NotificationChannel(CHANNEL, "聽力輔助",
@@ -37,37 +44,47 @@ public final class HearingService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (stopping && engine == null) {
+            stopSelfResult(startId);
+            return START_NOT_STICKY;
+        }
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             finish("已停止。");
             return START_NOT_STICKY;
         }
         if (engine != null) return START_NOT_STICKY;
+        starting = true;
+        noiseSuppressionStatus = "";
+        publish("正在啟動收音…");
         try {
             startForeground(NOTIFICATION_ID, notification());
         } catch (SecurityException | IllegalStateException e) {
             finish("無法啟動麥克風前景服務，請確認權限。");
             return START_NOT_STICKY;
         }
+        int currentGeneration = ++generation;
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                .setOnAudioFocusChangeListener(change -> {
-                    if (change != AudioManager.AUDIOFOCUS_GAIN) finish("音訊焦點已中斷，已停止播放。");
-                }).build();
+                .setOnAudioFocusChangeListener(change ->
+                        onAudioFocusChange(currentGeneration, change)).build();
         if (manager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             finish("無法取得音訊焦點。");
             return START_NOT_STICKY;
         }
-        int currentGeneration = ++generation;
+        if (currentGeneration != generation) return START_NOT_STICKY;
         active = true;
         publish("正在確認耳機及麥克風…");
-        engine = new AudioEngine(manager, CONTROLS, new AudioEngine.Listener() {
+        engine = new AudioEngine(manager, CONTROLS, debugBuild, new AudioEngine.Listener() {
             @Override public void onStarted() {
-                if (currentGeneration == generation && engine != null) publish("正在收音並播放");
+                if (currentGeneration == generation && engine != null && !stopping) {
+                    starting = false;
+                    publish("正在收音並播放");
+                }
             }
 
             @Override public void onStopped(String reason) {
-                if (currentGeneration == generation) finish(reason);
+                if (currentGeneration == generation) completeEngineStop(reason);
             }
         });
         engine.start();
@@ -81,7 +98,7 @@ public final class HearingService extends Service {
                 new Intent(this, HearingService.class).setAction(ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         return new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("Clear Ear 正在使用麥克風")
                 .setContentText("點擊返回，或停止收音")
                 .setContentIntent(open)
@@ -95,24 +112,65 @@ public final class HearingService extends Service {
         sendBroadcast(new Intent(ACTION_STATE).setPackage(getPackageName()));
     }
 
+    private void onAudioFocusChange(int callbackGeneration, int change) {
+        if (change == AudioManager.AUDIOFOCUS_GAIN
+                || callbackGeneration != generation || !active || stopping) return;
+        finish("音訊焦點已中斷，已停止播放。");
+    }
+
     private void finish(String message) {
-        ++generation;
         if (engine != null) {
+            if (stopping) return;
+            starting = false;
+            stopping = true;
+            stopMessage = message;
+            publish("正在停止…");
             engine.stop(null);
-            engine = null;
+            return;
         }
+        completeFinish(message);
+    }
+
+    private void completeEngineStop(String reason) {
+        String message = stopping && stopMessage != null ? stopMessage : reason;
+        if (isNoiseSuppressionFailure(reason)) {
+            noiseSuppressionStatus = reason.contains("不支援")
+                    ? "此裝置不支援 NoiseSuppressor；本次未啟用。"
+                    : "NoiseSuppressor 無法建立或確認；本次測試未啟用。"
+                    + "請停止服務並關閉測試開關，再開始一般收音。";
+            // Keep the test failure in its dedicated UI field; do not replace the
+            // ordinary service status with an audio-engine diagnostic.
+            message = stopping && stopMessage != null ? stopMessage : "已停止。";
+        } else if (stopping && stopMessage != null && reason != null) {
+            message = stopMessage + " " + reason;
+        }
+        completeFinish(message == null ? "已停止。" : message);
+    }
+
+    private boolean isNoiseSuppressionFailure(String reason) {
+        return reason != null && (reason.contains("NoiseSuppressor")
+                || reason.contains("麥克風音訊工作階段"));
+    }
+
+    private void completeFinish(String message) {
+        ++generation;
+        engine = null;
         if (focus != null) {
             manager.abandonAudioFocusRequest(focus);
             focus = null;
         }
         active = false;
+        starting = false;
+        stopping = false;
+        stopMessage = null;
         publish(message);
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
 
     @Override public void onDestroy() {
-        if (engine != null || active) finish("已停止。");
+        if (engine != null || (active && !stopping)) finish("已停止。");
+        else if (starting && !stopping) completeFinish("已停止。");
         super.onDestroy();
     }
 
