@@ -20,18 +20,13 @@ final class AudioEngine {
     interface Listener {
         void onStarted();
 
-        /** Legacy callback; only invoked through the default two-argument overload. */
-        void onStopped(String reason);
-
         /**
          * Always posted exactly once per engine run on the main thread, even when the
          * audio thread dies with an {@link Error}. {@code noiseSuppressorFailure} is
          * {@link NoiseSuppressorController.Failure#NONE} unless creating/enabling the
          * NoiseSuppressor itself failed; release failures never set it.
          */
-        default void onStopped(String reason, NoiseSuppressorController.Failure noiseSuppressorFailure) {
-            onStopped(reason);
-        }
+        void onStopped(String reason, NoiseSuppressorController.Failure noiseSuppressorFailure);
     }
 
     private static final String TAG = "ClearEarAudio";
@@ -47,13 +42,17 @@ final class AudioEngine {
     private final Object trackLock = new Object();
     private volatile boolean running = true;
     private volatile String stopReason;
+    /** Set under trackLock when an Error escapes pause/flush in {@link #stop}. */
+    private volatile boolean stopFatal;
     private volatile boolean routeVerified;
     private volatile AudioRecord recorder;
     private volatile AudioTrack track;
     private NoiseSuppressorController.Effect noiseSuppressor;
     private boolean callbackRegistered;
-    private AudioDeviceInfo output;
-    private AudioDeviceInfo microphone;
+    // Written once on the audio thread in run(); read there and by the device/routing
+    // callbacks on the main thread, so they must be volatile for visibility.
+    private volatile AudioDeviceInfo output;
+    private volatile AudioDeviceInfo microphone;
 
     AudioEngine(AudioManager manager, AtomicReference<AudioProcessor.Controls> controls,
             boolean debugBuild, Listener listener) {
@@ -251,9 +250,16 @@ final class AudioEngine {
         }
     }
 
-    /** Audio thread only. Stops output first (pause + flush), then releases inputs. */
+    /**
+     * Audio thread only. Stops output first (pause + flush), then releases inputs.
+     * Input release still runs if that stop throws an Error (the Error then propagates
+     * and is reported as fatal through {@link #stopFatal}).
+     */
     private void releaseInputs(AudioCleanup.Failures cleanup) {
-        stop(null);
+        AudioCleanup.thenAlways(() -> stop(null), () -> releaseInputResources(cleanup));
+    }
+
+    private void releaseInputResources(AudioCleanup.Failures cleanup) {
         if (callbackRegistered) {
             callbackRegistered = false;
             cleanup.run("音訊裝置監聽器清理失敗。",
@@ -278,29 +284,50 @@ final class AudioEngine {
         }
     }
 
-    /** Audio thread only. Pause + flush + release under trackLock. */
+    /**
+     * Audio thread only. Under trackLock: pause -> flush -> remove routing listener ->
+     * release, so a failing listener removal can never skip the flush (red line 3).
+     */
     private void releaseOutput(AudioCleanup.Failures cleanup) {
         synchronized (trackLock) {
             running = false;
             AudioTrack currentTrack = track;
             if (currentTrack == null) return;
             track = null;
-            cleanup.run("輸出路由監聽器清理失敗。",
-                    () -> currentTrack.removeOnRoutingChangedListener(routingListener));
-            cleanup.run("暫停音訊輸出時發生錯誤。", () -> {
-                if (currentTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) currentTrack.pause();
-            });
-            cleanup.run("清除音訊緩衝時發生錯誤。", currentTrack::flush);
-            cleanup.run("音訊輸出資源清理失敗。", currentTrack::release);
+            AudioCleanup.releaseOutput(cleanup, outputSteps(currentTrack));
         }
+    }
+
+    private AudioCleanup.Output outputSteps(AudioTrack target) {
+        return new AudioCleanup.Output() {
+            @Override public void pause() {
+                if (target.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) target.pause();
+            }
+
+            @Override public void flush() {
+                target.flush();
+            }
+
+            @Override public void removeRoutingListener() {
+                target.removeOnRoutingChangedListener(routingListener);
+            }
+
+            @Override public void release() {
+                target.release();
+            }
+        };
     }
 
     private void postStopped(String runFailure, AudioCleanup.Failures cleanup,
             NoiseSuppressorController.Failure setupFailure) {
-        String message = AudioCleanup.append(runFailure, cleanup.message());
-        if (cleanup.fatal()) message = AudioCleanup.append(message, "音訊資源清理發生嚴重錯誤。");
-        message = AudioCleanup.append(message, stopReason);
-        final String reason = message;
+        // stopFatal is written under trackLock before releaseOutput() takes that lock,
+        // so it is visible here for every stop() that actually paused/flushed a track.
+        // On a NoiseSuppressor setup failure the reason carries only the additional
+        // messages (or null); the setup sentence is conveyed by setupFailure and was
+        // already logged through CLEANUP_LOG in run()'s catch.
+        final String reason = AudioCleanup.stopMessage(runFailure,
+                setupFailure != NoiseSuppressorController.Failure.NONE,
+                cleanup.message(), cleanup.fatal() || stopFatal, stopReason);
         main.post(() -> listener.onStopped(reason, setupFailure));
     }
 
@@ -332,6 +359,12 @@ final class AudioEngine {
                 });
     }
 
+    /**
+     * Any thread. Stops the loop and pauses + flushes the output under trackLock.
+     * An Error from pause/flush is recorded (message + {@link #stopFatal}) and then
+     * rethrown to the caller unchanged; the audio thread's finally still releases
+     * everything and posts onStopped, which reports the fatal cleanup.
+     */
     void stop(String reason) {
         synchronized (trackLock) {
             if (reason != null && stopReason == null) stopReason = reason;
@@ -340,12 +373,10 @@ final class AudioEngine {
             if (current == null) return;
             AudioCleanup.Failures stopFailures = new AudioCleanup.Failures(CLEANUP_LOG);
             try {
-                stopFailures.run("暫停音訊輸出時發生錯誤。", () -> {
-                    if (current.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) current.pause();
-                });
-                stopFailures.run("清除音訊緩衝時發生錯誤。", current::flush);
+                AudioCleanup.pauseAndFlush(stopFailures, outputSteps(current));
             } finally {
                 stopReason = AudioCleanup.append(stopReason, stopFailures.message());
+                if (stopFailures.fatal()) stopFatal = true;
             }
         }
     }

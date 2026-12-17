@@ -95,6 +95,60 @@ final class AudioCleanup {
         }
     }
 
+    static final String PAUSE_FAILED = "暫停音訊輸出時發生錯誤。";
+    static final String FLUSH_FAILED = "清除音訊緩衝時發生錯誤。";
+    static final String DETACH_FAILED = "輸出路由監聽器清理失敗。";
+    static final String RELEASE_FAILED = "音訊輸出資源清理失敗。";
+
+    /** Android-free view of the output steps so their order can be tested on the JVM. */
+    interface Output {
+        void pause();
+
+        void flush();
+
+        void removeRoutingListener();
+
+        void release();
+    }
+
+    /**
+     * Pause then flush (red line 3: no residual buffered audio). Each step is isolated
+     * by {@code cleanup}; an Error is recorded as fatal and rethrown.
+     */
+    static void pauseAndFlush(Failures cleanup, Output output) {
+        cleanup.run(PAUSE_FAILED, output::pause);
+        cleanup.run(FLUSH_FAILED, output::flush);
+    }
+
+    /**
+     * Final output release: pause -> flush -> remove routing listener -> release.
+     * Flushing comes first so a failing listener removal can never skip it.
+     */
+    static void releaseOutput(Failures cleanup, Output output) {
+        pauseAndFlush(cleanup, output);
+        cleanup.run(DETACH_FAILED, output::removeRoutingListener);
+        cleanup.run(RELEASE_FAILED, output::release);
+    }
+
+    static final String FATAL_CLEANUP = "音訊資源清理發生嚴重錯誤。";
+
+    /**
+     * Builds the {@code reason} handed to {@code onStopped}. Order: run failure, cleanup
+     * failures, fatal-cleanup notice, stop reason.
+     *
+     * <p>When the NoiseSuppressor setup itself failed, {@code runFailure} is that setup
+     * failure sentence; it is dropped here because the typed failure already carries it
+     * (and the original text is logged where the failure is caught). Only the additional
+     * messages remain, or {@code null} if there are none. Otherwise the result is
+     * unchanged from the historical concatenation.
+     */
+    static String stopMessage(String runFailure, boolean noiseSuppressorSetupFailed,
+            String cleanupMessage, boolean fatal, String stopReason) {
+        String message = append(noiseSuppressorSetupFailed ? null : runFailure, cleanupMessage);
+        if (fatal) message = append(message, FATAL_CLEANUP);
+        return append(message, stopReason);
+    }
+
     static String append(String current, String message) {
         if (message == null) return current;
         return current == null ? message : current + " " + message;

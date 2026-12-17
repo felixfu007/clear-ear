@@ -97,10 +97,6 @@ public final class HearingService extends Service {
                 }
             }
 
-            @Override public void onStopped(String reason) {
-                onStopped(reason, NoiseSuppressorController.Failure.NONE);
-            }
-
             @Override public void onStopped(String reason,
                     NoiseSuppressorController.Failure nsFailure) {
                 if (currentGeneration == generation) completeEngineStop(reason, nsFailure);
@@ -154,15 +150,40 @@ public final class HearingService extends Service {
         if (nsFailure == null) nsFailure = NoiseSuppressorController.Failure.NONE;
         String message = stopping && stopMessage != null ? stopMessage : reason;
         if (nsFailure != NoiseSuppressorController.Failure.NONE) {
-            noiseSuppressionStatus = nsFailure == NoiseSuppressorController.Failure.UNSUPPORTED
-                    ? "此裝置不支援 NoiseSuppressor；本次未啟用。"
-                    : "NoiseSuppressor 無法建立或確認；本次測試未啟用。"
-                    + "請停止服務並關閉測試開關，再開始一般收音。";
-            // The dedicated test field carries the fixed spec wording; the ordinary
-            // status keeps a stop prefix and still appends the engine's original
-            // reason so diagnostics and any cleanup failures remain visible.
-            String base = stopping && stopMessage != null ? stopMessage : "已停止。";
-            message = reason != null ? base + " " + reason : base;
+            // Spec #11 R1: the main status says what happened and what to do next;
+            // the test field carries the result category. When nsFailure != NONE the
+            // engine's reason holds only additional messages (cleanup, stop reason)
+            // or null; the NoiseSuppressor failure itself is expressed by the type.
+            // Every Failure type has its own explicit case and there is no default
+            // branch, so no type can silently inherit another type's wording.
+            String cause = null;
+            String nextStep = null;
+            switch (nsFailure) {
+                case UNSUPPORTED:
+                    cause = "此裝置不支援 NoiseSuppressor 內部測試，未開始收音。";
+                    nextStep = "請先關閉內部測試開關，再開始收音。";
+                    noiseSuppressionStatus = "測試結果：平台回報此裝置沒有 NoiseSuppressor，本次未套用。"
+                            + "開關仍為開啟；技術細節見 logcat 標籤 ClearEarAudio。";
+                    break;
+                case SETUP_FAILED:
+                    cause = "NoiseSuppressor 內部測試無法啟用，未開始收音。";
+                    nextStep = "請先關閉內部測試開關，再開始收音。";
+                    noiseSuppressionStatus = "測試結果：NoiseSuppressor 建立、啟用或狀態確認失敗，本次未套用。"
+                            + "開關仍為開啟；技術細節見 logcat 標籤 ClearEarAudio。";
+                    break;
+                case NOT_DEBUG_BUILD:
+                    cause = "此版本不提供 NoiseSuppressor 內部測試，未開始收音。";
+                    noiseSuppressionStatus = "測試結果：此版本不是 Debug 版本，不提供 NoiseSuppressor 內部測試，本次未套用。";
+                    break;
+                case NONE:
+                    break; // Excluded by the enclosing if; listed for completeness.
+            }
+            StringBuilder text = new StringBuilder(
+                    stopping && stopMessage != null ? stopMessage : "已停止。");
+            if (cause != null) text.append(' ').append(cause);
+            if (nextStep != null) text.append(' ').append(nextStep);
+            if (reason != null) text.append(' ').append("其他訊息：").append(reason);
+            message = text.toString();
         } else if (stopping && stopMessage != null && reason != null) {
             message = stopMessage + " " + reason;
         }

@@ -10,6 +10,7 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
@@ -163,6 +164,11 @@ public final class MainActivity extends Activity {
         noiseSuppressionSwitch = new Switch(this);
         noiseSuppressionSwitch.setText("NoiseSuppressor（僅內部測試）");
         noiseSuppressionSwitch.setMinHeight(dp(48));
+        // Spec #11 R3: enabled #234139, disabled #535B57 (both readable on #F5F8F7).
+        noiseSuppressionSwitch.setTextColor(new ColorStateList(
+                new int[][]{new int[]{-android.R.attr.state_enabled}, new int[]{}},
+                new int[]{Color.rgb(83, 91, 87), Color.rgb(35, 65, 57)}));
+        noiseSuppressionSwitch.setTextSize(16);
         noiseSuppressionSwitch.setChecked(noiseSuppressionTestEnabled);
         noiseSuppressionSwitch.setOnCheckedChangeListener((button, checked) -> {
             if (HearingService.starting || HearingService.active || HearingService.stopping) {
@@ -185,7 +191,9 @@ public final class MainActivity extends Activity {
         parent.addView(explanation);
 
         noiseSuppressionStatus = text("", 15, Color.rgb(35, 65, 57));
-        noiseSuppressionStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        // Spec #11 R1-4: the main status is the only live region; this field stays
+        // focusable for TalkBack browsing but is not announced on its own.
+        noiseSuppressionStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_NONE);
         noiseSuppressionStatus.setPadding(0, dp(4), 0, dp(8));
         parent.addView(noiseSuppressionStatus);
         refreshNoiseSuppressionStatus();

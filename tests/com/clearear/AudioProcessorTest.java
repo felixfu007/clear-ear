@@ -54,6 +54,11 @@ public final class AudioProcessorTest {
         testStopCallbackPostedWhenCleanupThrowsError();
         testThenAlwaysKeepsPrimaryFailure();
         testAppendIgnoresNull();
+        testReleaseOutputOrder();
+        testReleaseOutputFlushesBeforeDetachError();
+        testPauseAndFlushErrorIsFatal();
+        testStopMessageWithoutSetupFailureUnchanged();
+        testStopMessageDropsSetupFailureSentence();
         System.out.println("AudioProcessor tests passed");
     }
 
@@ -346,11 +351,120 @@ public final class AudioProcessorTest {
         require(propagated, "primary Error must propagate");
     }
 
+    /** Records P(ause) F(lush) D(etach listener) R(elease); fails the step named by failAt. */
+    private static AudioCleanup.Output recordingOutput(StringBuilder order, char failAt, Throwable failure) {
+        return new AudioCleanup.Output() {
+            private void step(char name) {
+                order.append(name);
+                if (name == failAt) {
+                    if (failure instanceof Error) throw (Error) failure;
+                    throw (RuntimeException) failure;
+                }
+            }
+
+            @Override public void pause() {
+                step('P');
+            }
+
+            @Override public void flush() {
+                step('F');
+            }
+
+            @Override public void removeRoutingListener() {
+                step('D');
+            }
+
+            @Override public void release() {
+                step('R');
+            }
+        };
+    }
+
+    private static void testReleaseOutputOrder() {
+        StringBuilder order = new StringBuilder();
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        AudioCleanup.releaseOutput(cleanup, recordingOutput(order, '-', null));
+        require("PFDR".contentEquals(order), "output release must be pause -> flush -> detach -> release");
+        require(cleanup.message() == null && !cleanup.fatal(), "clean release must record nothing");
+
+        StringBuilder runtimeOrder = new StringBuilder();
+        AudioCleanup.Failures runtimeCleanup = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        AudioCleanup.releaseOutput(runtimeCleanup,
+                recordingOutput(runtimeOrder, 'D', new IllegalStateException("detach")));
+        require("PFDR".contentEquals(runtimeOrder), "a RuntimeException on detach must not skip release");
+        require(AudioCleanup.DETACH_FAILED.equals(runtimeCleanup.message()) && !runtimeCleanup.fatal(),
+                "detach RuntimeException must be recorded as non-fatal");
+    }
+
+    private static void testReleaseOutputFlushesBeforeDetachError() {
+        StringBuilder order = new StringBuilder();
+        Error thrown = new AssertionError("detach died");
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        boolean propagated = false;
+        try {
+            AudioCleanup.releaseOutput(cleanup, recordingOutput(order, 'D', thrown));
+        } catch (AssertionError e) {
+            require(e == thrown, "detach Error must propagate unchanged");
+            propagated = true;
+        }
+        require(propagated, "detach Error must not be swallowed");
+        require("PFD".contentEquals(order), "pause and flush must already have run when detach throws an Error");
+        require(cleanup.fatal() && AudioCleanup.DETACH_FAILED.equals(cleanup.message()),
+                "detach Error must be recorded as fatal");
+    }
+
+    private static void testPauseAndFlushErrorIsFatal() {
+        StringBuilder order = new StringBuilder();
+        AudioCleanup.Failures ok = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        AudioCleanup.pauseAndFlush(ok, recordingOutput(order, '-', null));
+        require("PF".contentEquals(order), "stop must pause then flush and touch nothing else");
+
+        StringBuilder flushOrder = new StringBuilder();
+        Error thrown = new AssertionError("flush died");
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        boolean propagated = false;
+        try {
+            AudioCleanup.pauseAndFlush(cleanup, recordingOutput(flushOrder, 'F', thrown));
+        } catch (AssertionError e) {
+            require(e == thrown, "flush Error must propagate unchanged");
+            propagated = true;
+        }
+        require(propagated && "PF".contentEquals(flushOrder), "flush Error must propagate after pausing");
+        require(cleanup.fatal() && AudioCleanup.FLUSH_FAILED.equals(cleanup.message()),
+                "stop's flush Error must be observable as fatal");
+    }
+
     private static void testAppendIgnoresNull() {
         require("a".equals(AudioCleanup.append("a", null)), "appending null must not add 'null'");
         require("b".equals(AudioCleanup.append(null, "b")), "append to null must return the message");
         require(AudioCleanup.append(null, null) == null, "null + null must stay null");
         require("a b".equals(AudioCleanup.append("a", "b")), "append must join with a space");
+    }
+
+    private static void testStopMessageWithoutSetupFailureUnchanged() {
+        // Historical concatenation: runFailure, cleanup, fatal notice, stopReason.
+        require(AudioCleanup.stopMessage(null, false, null, false, null) == null,
+                "a clean stop must report no reason");
+        require("run clean".equals(AudioCleanup.stopMessage("run", false, "clean", false, null)),
+                "run failure must precede cleanup messages");
+        require(("run clean " + AudioCleanup.FATAL_CLEANUP + " stop").equals(
+                        AudioCleanup.stopMessage("run", false, "clean", true, "stop")),
+                "order must stay run -> cleanup -> fatal -> stopReason");
+        require("耳機已斷線，已停止播放。".equals(
+                        AudioCleanup.stopMessage(null, false, null, false, "耳機已斷線，已停止播放。")),
+                "a stop reason alone must pass through unchanged");
+    }
+
+    private static void testStopMessageDropsSetupFailureSentence() {
+        String setup = "NoiseSuppressor 內部測試只能在 Debug 版本使用。";
+        require(AudioCleanup.stopMessage(setup, true, null, false, null) == null,
+                "setup failure without extra messages must report a null reason");
+        String extra = AudioCleanup.stopMessage(setup, true, "麥克風資源清理失敗。", true, "stop");
+        require(("麥克風資源清理失敗。 " + AudioCleanup.FATAL_CLEANUP + " stop").equals(extra),
+                "setup failure must keep cleanup, fatal and stop messages in order");
+        require(!extra.contains("NoiseSuppressor"), "setup failure sentence must not reach the reason");
+        require(AudioCleanup.FATAL_CLEANUP.equals(AudioCleanup.stopMessage(setup, true, null, true, null)),
+                "fatal cleanup must still be reported on setup failure");
     }
 
     private static NoiseSuppressorController.SetupException expectSetupFailure(

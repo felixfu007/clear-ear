@@ -18,7 +18,11 @@
 | 5 | 實機驗證清單文件化（docs/release/device-checklist.md） | test-engineer | 完成 | 清單已建立；列出權限/API、路由、斷線、焦點、音量／SPL、延遲、回授、背景及隱私的測試步驟。未執行任何實機測試 |
 | 6 | 發佈前檢查清單文件化（docs/release/release-checklist.md） | release-engineer | 完成 | 已建立內部測試與外部分發雙閘門；外部分發預設封鎖，需另經範圍／監管、聲學證據、審查與使用者批准 |
 | 10 | 雜音／延遲原因分析及內建降噪可行性 | audio-dsp → test-engineer → safety-reviewer | 進行中 | Debug-only、預設關閉的內部 NoiseSuppressor 測試開關已實作；2026-12-16 lint、`assembleDebug`、含 R8 的 `assembleRelease`、JVM 測試（`-encoding UTF-8`）及 `git diff --check` 通過，完整安全審查 APPROVE WITH NITS（無阻擋項）。第一輪建議（失敗型別、清理例外記錄、Error 不卡 stopping、CI 編碼、release 不得 debuggable、規格書 1.1）已修正、重新驗證並二次審查 APPROVE WITH NITS；剩餘小項見 #11。待辦：Pixel 9 預設值基線與開關實機比較。未使用模擬器或實體裝置；實機比較仍須先完成預設值基線與原因分析。不得宣稱產品就緒或 NoiseSuppressor 實際效果已驗證 |
-| 11 | 第二輪安全審查非阻擋建議 | audio-dsp／android-platform／ux-designer → safety-reviewer | 待辦 | releaseOutput 改為 pause → flush → 移除 listener → release；移除無呼叫者的單參數 `onStopped`；NOT_DEBUG_BUILD 測試區文字；主狀態與測試區文字重複；Switch 標籤色 #234139；`stop(null)` Error 標 fatal；`output／microphone` 跨執行緒可見性。詳見進度日誌 2026-12-16 第 37 條 |
+| 11 | 第二輪安全審查非阻擋建議 | audio-dsp／android-platform／ux-designer → safety-reviewer | 完成 | 2026-12-17 全數處置：releaseOutput 順序、單參數 onStopped 移除、三種 Failure 文案分支、測試區取消 live region、Switch 色、stopFatal、volatile。clean lint／debug／release（R8）、JVM 測試通過；safety-reviewer APPROVE WITH NITS；規格書升 1.2。殘留 NITS 見 #15 |
+| 15 | 第三輪審查非阻擋建議 | audio-dsp／android-platform | 待辦 | `pauseAndFlush` 中 pause 拋 Error 會跳過 flush（建議 thenAlways(pause, flush) 並補測試，併入 #13 第一步）；pause Error 時 reason 可能重複一句；completeEngineStop 的 enum switch 無 default 不會警示新列舉值；HearingService 文案組合無 JVM 測試 |
+| 12 | CI Actions 版本升級 | release-engineer | 完成 | 2026-12-17 `b14250c` 升 checkout v7／setup-java v6／setup-gradle v5／setup-android v4（均 node24）；run 49948904884 兩 job 綠燈，日誌無 Node.js 20 字樣；僅剩 setup-android 內部「sdkmanager is deprecated」資訊性警告，不影響。gradle/actions v6 需同意 Gradle 商業條款（快取專有元件），屬使用者決策，暫留 v5 |
+| 13 | 安全強化：開始收音淡入＋增益平滑、嘯叫偵測自動降增益、保守模式（放大上限 +12 dB） | audio-dsp／ux-designer → android-platform → safety-reviewer | 進行中 | 使用者 2026-12-17 選定。設計階段：audio-dsp 技術提案、UX 規格 docs/design/balance-and-safety-spec.md。待 #11 合併後實作，避免 AudioEngine 衝突 |
+| 14 | 左右平衡（手動、只衰減、不輸入聽力數據） | audio-dsp／ux-designer → android-platform → safety-reviewer | 進行中 | 產品方向 B（見決策紀錄 2026-12-17）。設計階段；需評估立體聲輸出影響；每聲道各自限幅，不得提高既有上限；文案不得寫「補償」 |
 
 ## P2 — 卡關／休眠
 
@@ -32,3 +36,5 @@
 - 2026-12-11：主管裁決 P0 = CI + release 組建，先堵 DoD 漏洞再做功能面；無障礙列 P1 首位（產品性質使然）；美術不設獨立編制、行銷/ASO 不設編制。
 - 2026-12-11：簽章金鑰認定為「唯一必須使用者親自執行」事項，其餘皆由團隊自主推進。
 - 2026-12-16：使用者決定 Clear Ear 維持內部實驗用途；不對外宣稱聽損補償或聽力安全。顧問指出的數位峰值／實際聲壓界線需在系統規格中明確，DSP 數值不因本次諮詢變更。
+- 2026-12-17：經聽力健康顧問判定，使用者裁決產品方向 B：本人自用，可手動調整左右平衡與 EQ，但**不輸入聽力圖、不依聽力數據自動調整、不宣稱補償**。顧問判定越界、不做的項目：依聽力圖產生增益（含 NAL/DSL 驗配公式）、App 內聽力自測、把任何聽力檢查數值直接換算成增益。任何個人健康資料不入版控、不入文件。安全強化優先做 #13。
+- 2026-12-17：左右平衡由使用者選擇「App 內做，優先處理」（需改立體聲輸出；合併前必須實機量測單聲道→立體聲是否有 +3 dB 位準差，量測需使用者操作）。顧問意見主管採納：平衡 ±12 dB 只衰減、不允許單耳靜音；保守模式預設開啟，既有 >+12 設定僅在首次升級時降一次；嘯叫採混合模型（引擎 5–10 ms 內暫時壓低 −12 dB，同時永久調低「放大」6 dB，回升不超過新設定值），壓低中持續、60 s 內第 3 次或放大已為 0 仍嘯叫則自動停止；淡入 0.75 s 套用於每次路由確認後的開始。實作順序：保守模式＋處理器夾限 → 立體聲平衡 → 淡入／增益平滑 → 嘯叫偵測，每步獨立 commit 並經 safety-reviewer。
