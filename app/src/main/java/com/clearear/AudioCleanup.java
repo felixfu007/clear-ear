@@ -113,16 +113,22 @@ final class AudioCleanup {
 
     /**
      * Pause then flush (red line 3: no residual buffered audio). Each step is isolated
-     * by {@code cleanup}; an Error is recorded as fatal and rethrown.
+     * by {@code cleanup}; an Error is recorded as fatal and rethrown. Flush is attempted
+     * even when pause throws an Error; that pause Error is rethrown afterwards, and a
+     * throwable escaping flush is attached to it as suppressed instead of replacing it.
      */
     static void pauseAndFlush(Failures cleanup, Output output) {
-        cleanup.run(PAUSE_FAILED, output::pause);
-        cleanup.run(FLUSH_FAILED, output::flush);
+        thenAlways(() -> cleanup.run(PAUSE_FAILED, output::pause),
+                () -> cleanup.run(FLUSH_FAILED, output::flush));
     }
 
     /**
      * Final output release: pause -> flush -> remove routing listener -> release.
      * Flushing comes first so a failing listener removal can never skip it.
+     * A RuntimeException never skips a later step. An Error from pause or flush is
+     * rethrown once the flush attempt is done, so listener removal and release are
+     * not attempted (the same policy as an Error from listener removal skipping
+     * release).
      */
     static void releaseOutput(Failures cleanup, Output output) {
         pauseAndFlush(cleanup, output);

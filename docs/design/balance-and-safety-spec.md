@@ -415,6 +415,40 @@ M2（不建議）：引擎內部另外做暫時衰減，滑桿值不變。缺點
 
 ---
 
+### 實作核對 2026-12-17（保守模式部分；設計師讀碼）
+
+範圍：工作樹未 commit 的 `MainActivity.java`、`HearingService.java` L21（`CONTROLS` 預設 `conservative = true`）。左右平衡（BS-06..08）與嘯叫（BS-09、N1、H-1／H-2）尚未實作，不在本次核對範圍。核對者無法執行 `git diff`，以現行檔案全文比對本規格。
+
+| ID | 判定 | 依據 |
+|---|---|---|
+| BS-01 | 符合 | `gainMax()` 為 12／18；滑桿 `max = gainMax() - 0`；載入時 `gain` 鉗制在 0..18；引擎端 `AudioProcessor.process` 依 `controls.conservative` 鉗制 12／18（縱深防護已到位）；`CONTROLS` 初值為保守開啟。無平衡程式碼 |
+| BS-02 | 符合 | 沒有 `conservative_mode` 時視為 true 並寫入；`gain > 12` 時先改欄位與偏好，`updateControls()` 在建立滑桿前執行，滑桿以新值建立，不經 `setMax` 鉗制陷阱；N2 顯示 C-5 |
+| BS-03 | 符合 | `enableConservativeMode()`：`gain = min(gain,12)` → 存檔 → `updateControls()` → `setMax(12)` → `setProgress` → 更新標籤，順序正確 |
+| BS-04 | 符合（需實機 BS-D2） | 點擊路徑經覆寫 `toggle()` 不切換；拖動拇指路徑在 listener 內 `setChecked(true)` 回復；只有 N4「關閉保守模式」會呼叫 `disableConservativeMode()`；N4 為內嵌 `LinearLayout`，非模態；`onStop` 收起 N4 |
+| BS-05 | 符合 | `disableConservativeMode()` 只 `setMax(18)`，不改 `gain` |
+| BS-10 | 符合（保守模式範圍） | live region：`status`、N2（僅使用者切換時 polite）、N4 提示；Debug 區狀態為 NONE |
+| BS-11 | 符合 | C-1..C-9、G-1、G-2 逐字相符；無禁用字詞。既有安全警語未見變動，但因無法執行 diff，請 safety-reviewer 以 diff 再確認 |
+| BS-12 | 符合 | 字級皆 sp；確認按鈕 `setSingleLine(false)`；N4 按鈕縱向；無 `maxLines`／`ellipsize` |
+| BS-13 | 符合 | 只用 `#234139`、`#535B57` |
+
+實作者回報偏差的判定：
+
+1. **開→關以覆寫 `toggle()` 攔截點擊、拖動時於 listener 回設開啟**：接受。這就是 3.4 允許的等效做法；`CompoundButton` 在廣播期間重入 `setChecked` 不會重複通知，`Switch` 依 `isChecked()` 決定拇指動畫，最終狀態一致。拖動路徑可能短暫讀出狀態變化，列入 BS-D2 實機觀察（TalkBack 使用者以雙擊為主，走點擊路徑）。
+2. **N2 只在使用者切換時設為 polite，其他時候 NONE**：接受。這比「常設 polite」更貼近第 8 節「只在使用者切換時改變並播報」的意圖；非使用者觸發的改寫（C-5 恢復成一般說明）都先設 NONE 再改文字，不會誤播。
+3. **偏好已有 `conservative_mode = true` 但 `gain > 12` 時靜默降值**：接受。正常操作不會產生此狀態（只可能來自外部改寫或備份還原），方向是更保守，且欄位、偏好、`CONTROLS`、畫面四者一致；不另加文案，避免新增未經顧問審查的文字。
+4. **C-5 經 `onSaveInstanceState` 保留**：接受。3.5 規定 C-5 保留到「切換保守模式或拖動『放大』」為止，旋轉等設定變更不屬於這兩者，保留才正確；重建後以 NONE 設定，不會重播。
+5. **N4 按鈕按下後焦點未移回開關**：**不接受，需修改**。N4 收起時，TalkBack 焦點所在的按鈕消失，焦點會跳到不可預期的位置；按「保持開啟」時畫面上沒有任何播報，使用者得不到結果回饋。修改方式見下。
+
+偏差 5 的修改指示（android-platform）：
+
+- 只在 N4 兩個按鈕的點擊處理中（不含 `onStop`、不含關→開），於 `hideConservativeConfirm()`（及 `disableConservativeMode()`）之後，以 `conservativeSwitch.post(...)` 延到版面更新後執行：
+  - `conservativeSwitch.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)`，讓 TalkBack 焦點回到開關並讀出「保守模式（放大上限 +12 dB），開關，已開啟／已關閉」；
+  - 若按下的按鈕當時持有輸入焦點（`v.isFocused()`，鍵盤／方向鍵使用者），另呼叫 `conservativeSwitch.requestFocus()`。
+- 不新增任何 `announceForAccessibility` 或文案。「關閉保守模式」時的 N2 播報（C-3）維持不變，與開關讀出的「已關閉」一致，不矛盾。
+- 驗收：讀碼確認上述兩個呼叫只出現在 N4 按鈕路徑；實機 BS-D2 加測「按『保持開啟』後 TalkBack 焦點落在開關並讀出已開啟」。
+
+---
+
 ## 11. 需主管拍板
 
 1. **立體聲輸出是左右平衡的前提**：現行輸出是單聲道，要改成立體聲屬於音訊路徑變更（audio-dsp 提案＋safety-reviewer）。若不改，#14 不實作。另外，Android 系統本身在「無障礙 → 音訊調整」已經有左右平衡；可以考慮先請使用者用系統設定，App 端不做。

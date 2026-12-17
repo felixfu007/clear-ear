@@ -2,9 +2,24 @@ package com.clearear;
 
 /** Stateful mono PCM processor, owned by the audio thread. */
 final class AudioProcessor {
+    /** Largest makeup gain accepted by {@link #process} in normal mode. */
+    static final float GAIN_MAX_DB = 18f;
+    /** Largest makeup gain accepted by {@link #process} in conservative mode. */
+    static final float GAIN_MAX_CONSERVATIVE_DB = 12f;
+    /** Each EQ band is clamped to [-EQ_LIMIT_DB, +EQ_LIMIT_DB]. */
+    static final float EQ_LIMIT_DB = 12f;
+
+    /**
+     * Immutable control snapshot published by the UI. Values are stored as given;
+     * {@link #process} clamps them when applying: gain to [0, GAIN_MAX_DB] (or
+     * [0, GAIN_MAX_CONSERVATIVE_DB] when {@link #conservative}), EQ to
+     * [-EQ_LIMIT_DB, EQ_LIMIT_DB], and NaN/Inf to 0 dB.
+     */
     static final class Controls {
         final float lowDb, midDb, highDb, gainDb;
         final boolean noiseSuppressionTestEnabled;
+        /** Conservative mode: makeup gain is capped at GAIN_MAX_CONSERVATIVE_DB. */
+        final boolean conservative;
 
         Controls(float lowDb, float midDb, float highDb, float gainDb) {
             this(lowDb, midDb, highDb, gainDb, false);
@@ -12,11 +27,17 @@ final class AudioProcessor {
 
         Controls(float lowDb, float midDb, float highDb, float gainDb,
                 boolean noiseSuppressionTestEnabled) {
+            this(lowDb, midDb, highDb, gainDb, noiseSuppressionTestEnabled, false);
+        }
+
+        Controls(float lowDb, float midDb, float highDb, float gainDb,
+                boolean noiseSuppressionTestEnabled, boolean conservative) {
             this.lowDb = lowDb;
             this.midDb = midDb;
             this.highDb = highDb;
             this.gainDb = gainDb;
             this.noiseSuppressionTestEnabled = noiseSuppressionTestEnabled;
+            this.conservative = conservative;
         }
     }
 
@@ -41,10 +62,12 @@ final class AudioProcessor {
 
     void process(short[] samples, int count, Controls controls) {
         if (previous != controls) {
-            low.peak(sampleRate, 250, controls.lowDb);
-            mid.peak(sampleRate, 1000, controls.midDb);
-            high.peak(sampleRate, 4000, controls.highDb);
-            gain = (float) Math.pow(10, controls.gainDb / 20);
+            // Clamp every new snapshot: the processor never trusts the caller's ranges.
+            low.peak(sampleRate, 250, clampDb(controls.lowDb, -EQ_LIMIT_DB, EQ_LIMIT_DB));
+            mid.peak(sampleRate, 1000, clampDb(controls.midDb, -EQ_LIMIT_DB, EQ_LIMIT_DB));
+            high.peak(sampleRate, 4000, clampDb(controls.highDb, -EQ_LIMIT_DB, EQ_LIMIT_DB));
+            float gainLimit = controls.conservative ? GAIN_MAX_CONSERVATIVE_DB : GAIN_MAX_DB;
+            gain = (float) Math.pow(10, clampDb(controls.gainDb, 0f, gainLimit) / 20);
             previous = controls;
         }
         for (int i = 0; i < count; i++) {
@@ -61,6 +84,12 @@ final class AudioProcessor {
             value = Math.max(-CEILING, Math.min(CEILING, value));
             samples[i] = (short) Math.round(value * 32767);
         }
+    }
+
+    /** Clamps {@code db} to [min, max]; NaN and infinities become 0 dB. Allocation-free. */
+    private static float clampDb(float db, float min, float max) {
+        if (Float.isNaN(db) || Float.isInfinite(db)) return 0f;
+        return Math.max(min, Math.min(max, db));
     }
 
     private static final class Biquad {

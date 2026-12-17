@@ -16,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -27,6 +28,10 @@ public final class MainActivity extends Activity {
     private static final int MIC_REQUEST = 1;
     private static final int EQ_MIN = -12, EQ_MAX = 12;
     private static final int GAIN_MIN = 0, GAIN_MAX = 18;
+    /** Spec balance-and-safety §3: "放大" cap while conservative mode is on. */
+    private static final int GAIN_CONSERVATIVE_MAX = 12;
+    private static final String PREF_CONSERVATIVE = "conservative_mode";
+    private static final String STATE_MIGRATED_FROM = "conservative_migrated_from";
     private TextView status;
     private Button toggle;
     private Switch noiseSuppressionSwitch;
@@ -34,6 +39,15 @@ public final class MainActivity extends Activity {
     private SharedPreferences preferences;
     private int low, mid, high, gain;
     private boolean noiseSuppressionTestEnabled;
+    private boolean conservative;
+    /** Pre-migration gain shown by C-5; 0 once the first-upgrade note is dismissed. */
+    private int migratedFromGain;
+    private SeekBar gainSlider;
+    private TextView gainLabel;
+    private Switch conservativeSwitch;
+    private TextView conservativeNote;
+    private LinearLayout conservativeConfirm;
+    private TextView conservativeConfirmPrompt;
     private boolean debugBuild;
     private boolean registered;
     private String localStatusOverride;
@@ -49,12 +63,13 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         debugBuild = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         preferences = getSharedPreferences("controls", MODE_PRIVATE);
-        low = clamp(preferences.getInt("low", 0), EQ_MIN, EQ_MAX);
-        mid = clamp(preferences.getInt("mid", 0), EQ_MIN, EQ_MAX);
-        high = clamp(preferences.getInt("high", 4), EQ_MIN, EQ_MAX);
-        gain = clamp(preferences.getInt("gain", 0), GAIN_MIN, GAIN_MAX);
+        low = clamp(readInt("low", 0), EQ_MIN, EQ_MAX);
+        mid = clamp(readInt("mid", 0), EQ_MIN, EQ_MAX);
+        high = clamp(readInt("high", 4), EQ_MIN, EQ_MAX);
+        gain = clamp(readInt("gain", 0), GAIN_MIN, GAIN_MAX);
+        loadConservativeMode(state);
         noiseSuppressionTestEnabled = debugBuild
-                && preferences.getBoolean("noise_suppression_test", false);
+                && readBoolean("noise_suppression_test", false);
         updateControls();
 
         ScrollView scroll = new ScrollView(this);
@@ -108,7 +123,8 @@ public final class MainActivity extends Activity {
         addSlider(content, "低音", "low", EQ_MIN, EQ_MAX, low);
         addSlider(content, "中音", "mid", EQ_MIN, EQ_MAX, mid);
         addSlider(content, "高音", "high", EQ_MIN, EQ_MAX, high);
-        addSlider(content, "放大", "gain", GAIN_MIN, GAIN_MAX, gain);
+        addSlider(content, "放大", "gain", GAIN_MIN, gainMax(), gain);
+        addConservativeModeControl(content);
 
         TextView warning = text("使用前先將手機媒體音量調低，再慢慢調整。"
                 + "數位音量上限無法保證所有耳機的實際音壓安全。"
@@ -125,6 +141,10 @@ public final class MainActivity extends Activity {
         description.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         parent.addView(description);
         SeekBar slider = new SeekBar(this);
+        if ("gain".equals(key)) {
+            gainSlider = slider;
+            gainLabel = description;
+        }
         slider.setMinimumHeight(dp(48));
         slider.setMax(max - min);
         slider.setProgress(Math.max(0, Math.min(max - min, value - min)));
@@ -138,7 +158,15 @@ public final class MainActivity extends Activity {
                     case "low": low = db; break;
                     case "mid": mid = db; break;
                     case "high": high = db; break;
-                    case "gain": gain = db; break;
+                    case "gain":
+                        gain = db;
+                        // Spec §3.5: the first-upgrade note (C-5) stays until the user
+                        // drags "放大"; restore the plain note without announcing it.
+                        if (migratedFromGain > 0) {
+                            migratedFromGain = 0;
+                            setConservativeNote(conservativeStateNote(), false);
+                        }
+                        break;
                     default: throw new IllegalArgumentException("Unknown control: " + key);
                 }
                 preferences.edit().putInt(key, db).apply();
@@ -153,7 +181,210 @@ public final class MainActivity extends Activity {
 
     private void updateControls() {
         HearingService.CONTROLS.set(new AudioProcessor.Controls(low, mid, high, gain,
-                debugBuild && noiseSuppressionTestEnabled));
+                debugBuild && noiseSuppressionTestEnabled, conservative));
+    }
+
+    private int gainMax() {
+        return conservative ? GAIN_CONSERVATIVE_MAX : GAIN_MAX;
+    }
+
+    /**
+     * Reads conservative mode. No stored key means this is the first launch since the
+     * feature shipped: default on and lower an existing gain above +12 dB exactly once.
+     * Afterwards the stored choice is respected, so a user who turned it off stays off.
+     */
+    private void loadConservativeMode(Bundle state) {
+        if (!preferences.contains(PREF_CONSERVATIVE)) {
+            conservative = true;
+            SharedPreferences.Editor editor = preferences.edit().putBoolean(PREF_CONSERVATIVE, true);
+            if (gain > GAIN_CONSERVATIVE_MAX) {
+                migratedFromGain = gain;
+                gain = GAIN_CONSERVATIVE_MAX;
+                editor.putInt("gain", gain);
+            }
+            editor.apply();
+            return;
+        }
+        conservative = readBoolean(PREF_CONSERVATIVE, true);
+        if (conservative && gain > GAIN_CONSERVATIVE_MAX) {
+            // Defensive: stored values disagree with the cap; keep field, prefs and
+            // CONTROLS consistent with what the slider can show.
+            gain = GAIN_CONSERVATIVE_MAX;
+            preferences.edit().putInt("gain", gain).apply();
+        }
+        if (state != null) {
+            // Keep the C-5 note across configuration changes until it is dismissed.
+            int restored = state.getInt(STATE_MIGRATED_FROM, 0);
+            if (conservative && restored > GAIN_CONSERVATIVE_MAX) migratedFromGain = restored;
+        }
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putInt(STATE_MIGRATED_FROM, migratedFromGain);
+    }
+
+    private void addConservativeModeControl(LinearLayout parent) {
+        conservativeSwitch = new Switch(this) {
+            // Spec §3.4 equivalent: a click while on does not flip the switch; it only
+            // opens the inline confirmation, so the cap never changes before confirming
+            // and TalkBack never hears "off" followed by "on".
+            @Override public void toggle() {
+                if (isChecked()) {
+                    showConservativeConfirm();
+                } else {
+                    super.toggle();
+                }
+            }
+        };
+        conservativeSwitch.setText("保守模式（放大上限 +12 dB）");
+        conservativeSwitch.setMinHeight(dp(48));
+        conservativeSwitch.setTextColor(new ColorStateList(
+                new int[][]{new int[]{-android.R.attr.state_enabled}, new int[]{}},
+                new int[]{Color.rgb(83, 91, 87), Color.rgb(35, 65, 57)}));
+        conservativeSwitch.setTextSize(16);
+        conservativeSwitch.setChecked(conservative);
+        conservativeSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (checked == conservative) return;
+            if (checked) {
+                enableConservativeMode();
+            } else {
+                // Thumb drags call setChecked() directly and bypass toggle(); revert and
+                // route them to the same inline confirmation.
+                button.setChecked(true);
+                showConservativeConfirm();
+            }
+        });
+        LinearLayout.LayoutParams switchParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        switchParams.topMargin = dp(12);
+        parent.addView(conservativeSwitch, switchParams);
+
+        conservativeNote = text("", 14, Color.rgb(83, 91, 87));
+        conservativeNote.setPadding(0, dp(4), 0, 0);
+        parent.addView(conservativeNote);
+        setConservativeNote(migratedFromGain > 0
+                ? "保守模式預設開啟，已將「放大」從 +" + migratedFromGain + " dB 調降為 +12 dB。"
+                : conservativeStateNote(), false);
+
+        TextView limitNote = text("數位上限不代表耳機實際發出的音量。", 14, Color.rgb(83, 91, 87));
+        limitNote.setPadding(0, dp(4), 0, 0);
+        parent.addView(limitNote);
+
+        conservativeConfirm = new LinearLayout(this);
+        conservativeConfirm.setOrientation(LinearLayout.VERTICAL);
+        conservativeConfirm.setPadding(0, dp(8), 0, 0);
+        conservativeConfirm.setVisibility(View.GONE);
+        conservativeConfirmPrompt = text("", 15, Color.rgb(35, 65, 57));
+        conservativeConfirmPrompt.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        conservativeConfirm.addView(conservativeConfirmPrompt);
+        Button keepOn = confirmButton("保持開啟");
+        keepOn.setOnClickListener(v -> {
+            boolean hadInputFocus = v.isFocused();
+            hideConservativeConfirm();
+            returnFocusToConservativeSwitch(hadInputFocus);
+        });
+        conservativeConfirm.addView(keepOn, confirmButtonParams());
+        Button turnOff = confirmButton("關閉保守模式");
+        turnOff.setOnClickListener(v -> {
+            boolean hadInputFocus = v.isFocused();
+            disableConservativeMode();
+            returnFocusToConservativeSwitch(hadInputFocus);
+        });
+        conservativeConfirm.addView(turnOff, confirmButtonParams());
+        parent.addView(conservativeConfirm);
+    }
+
+    /**
+     * N4 buttons only: the pressed button is about to become GONE, so hand TalkBack
+     * (and input focus, if the button held it before hiding) back to the switch.
+     * The focus check is taken before hiding because a GONE view drops its focus.
+     */
+    // Focus held by a hidden N4 button would be lost; restore it to the switch per UX
+    // acceptance deviation 5. Scoped to the N4 button path only.
+    @SuppressLint("AccessibilityFocus")
+    private void returnFocusToConservativeSwitch(boolean hadInputFocus) {
+        conservativeSwitch.post(() -> {
+            conservativeSwitch.performAccessibilityAction(
+                    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
+            if (hadInputFocus) conservativeSwitch.requestFocus();
+        });
+    }
+
+    private Button confirmButton(String label) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setSingleLine(false);
+        button.setMinHeight(dp(48));
+        button.setMinWidth(dp(48));
+        return button;
+    }
+
+    private LinearLayout.LayoutParams confirmButtonParams() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(8);
+        return params;
+    }
+
+    /** Off -> on: no confirmation; lower gain first, publish it, then shrink the slider. */
+    private void enableConservativeMode() {
+        int old = gain;
+        conservative = true;
+        migratedFromGain = 0;
+        gain = Math.min(gain, GAIN_CONSERVATIVE_MAX);
+        preferences.edit().putBoolean(PREF_CONSERVATIVE, true).putInt("gain", gain).apply();
+        updateControls();
+        // Only now touch the SeekBar: setMax(12) clamps progress through the
+        // fromUser == false path, which never writes gain (spec §3.3 trap).
+        gainSlider.setMax(GAIN_CONSERVATIVE_MAX - GAIN_MIN);
+        gainSlider.setProgress(gain - GAIN_MIN);
+        updateSliderLabel(gainLabel, gainSlider, "放大", gain);
+        hideConservativeConfirm();
+        setConservativeNote(old > GAIN_CONSERVATIVE_MAX
+                ? "已將「放大」從 +" + old + " dB 調降為 +12 dB。"
+                : conservativeStateNote(), true);
+    }
+
+    /** On -> off, reachable only from the N4 "關閉保守模式" button. Gain is unchanged. */
+    private void disableConservativeMode() {
+        conservative = false;
+        migratedFromGain = 0;
+        preferences.edit().putBoolean(PREF_CONSERVATIVE, false).apply();
+        updateControls();
+        gainSlider.setMax(GAIN_MAX - GAIN_MIN);
+        updateSliderLabel(gainLabel, gainSlider, "放大", gain);
+        conservativeSwitch.setChecked(false);
+        hideConservativeConfirm();
+        setConservativeNote(conservativeStateNote(), true);
+    }
+
+    private void showConservativeConfirm() {
+        if (conservativeConfirm.getVisibility() == View.VISIBLE) return;
+        conservativeConfirm.setVisibility(View.VISIBLE);
+        // Text is set on every show so the polite live region announces C-7 once.
+        conservativeConfirmPrompt.setText(
+                "確定要關閉保守模式嗎？關閉後「放大」最多可調到 +18 dB；目前設定不會改變。");
+    }
+
+    private void hideConservativeConfirm() {
+        if (conservativeConfirm == null) return;
+        conservativeConfirm.setVisibility(View.GONE);
+        conservativeConfirmPrompt.setText("");
+    }
+
+    private String conservativeStateNote() {
+        return conservative
+                ? "開啟中：「放大」最多 +12 dB。"
+                : "已關閉：「放大」最多 +18 dB。請慢慢調整。";
+    }
+
+    /** N2 is a polite live region only for changes caused by the user toggling the mode. */
+    private void setConservativeNote(String value, boolean announce) {
+        conservativeNote.setAccessibilityLiveRegion(announce
+                ? View.ACCESSIBILITY_LIVE_REGION_POLITE : View.ACCESSIBILITY_LIVE_REGION_NONE);
+        if (!value.contentEquals(conservativeNote.getText())) conservativeNote.setText(value);
     }
 
     private void addNoiseSuppressionTestControl(LinearLayout parent) {
@@ -224,6 +455,24 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** Reads an int preference; a value stored with the wrong type yields the default. */
+    private int readInt(String key, int fallback) {
+        try {
+            return preferences.getInt(key, fallback);
+        } catch (ClassCastException e) {
+            return fallback;
+        }
+    }
+
+    /** Reads a boolean preference; a value stored with the wrong type yields the default. */
+    private boolean readBoolean(String key, boolean fallback) {
+        try {
+            return preferences.getBoolean(key, fallback);
+        } catch (ClassCastException e) {
+            return fallback;
+        }
+    }
+
     private static int clamp(int value, int min, int max) {
         return Math.max(min, Math.min(max, value));
     }
@@ -243,7 +492,7 @@ public final class MainActivity extends Activity {
         boolean micNeeded = checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED;
         boolean notificationsNeeded = Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                && !preferences.getBoolean("asked_notifications", false);
+                && !readBoolean("asked_notifications", false);
         if (notificationsNeeded) {
             preferences.edit().putBoolean("asked_notifications", true).apply();
             if (micNeeded) {
@@ -284,6 +533,8 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        // Spec §3.4: leaving the screen dismisses N4, equivalent to "保持開啟".
+        hideConservativeConfirm();
         if (registered) {
             unregisterReceiver(receiver);
             registered = false;
@@ -314,11 +565,19 @@ public final class MainActivity extends Activity {
     }
 
     private void updateSliderLabel(TextView description, SeekBar slider, String label, int db) {
-        String value = label + "  " + (db > 0 ? "+" : "") + db + " dB";
+        String formatted = (db > 0 ? "+" : "") + db + " dB";
+        String value = label + "  " + formatted;
+        String accessible = value;
+        if (slider == gainSlider) {
+            // G-1 / G-2: show the current cap next to the value.
+            String cap = "+" + gainMax() + " dB";
+            value = label + "  " + formatted + "（上限 " + cap + "）";
+            accessible = label + " " + formatted + "，上限 " + cap;
+        }
         if (!value.contentEquals(description.getText())) description.setText(value);
         if (slider.getContentDescription() == null
-                || !value.contentEquals(slider.getContentDescription())) {
-            slider.setContentDescription(value);
+                || !accessible.contentEquals(slider.getContentDescription())) {
+            slider.setContentDescription(accessible);
         }
     }
 

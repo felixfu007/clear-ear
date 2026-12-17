@@ -1,5 +1,7 @@
 package com.clearear;
 
+import java.util.Arrays;
+
 public final class AudioProcessorTest {
     private static final int RATE = 48000;
 
@@ -35,6 +37,12 @@ public final class AudioProcessorTest {
         for (short sample : noiseSuppressionSamples) {
             require(Math.abs((int) sample) <= 8192, "NoiseSuppressor test bypassed the hard ceiling");
         }
+        testControlsConstructorsDefaultToNormalMode();
+        testConservativeGainIsCappedAt12Db();
+        testGainIsCappedAt18Db();
+        testEqIsCappedAt12Db();
+        testNonFiniteControlsBecomeZero();
+        testConservativeWorstCaseStaysUnderCeiling();
         testInvalidSession();
         testUnsupported();
         testAvailabilityThrows();
@@ -57,9 +65,140 @@ public final class AudioProcessorTest {
         testReleaseOutputOrder();
         testReleaseOutputFlushesBeforeDetachError();
         testPauseAndFlushErrorIsFatal();
+        testPauseErrorStillFlushes();
+        testReleaseOutputAfterPauseError();
         testStopMessageWithoutSetupFailureUnchanged();
         testStopMessageDropsSetupFailureSentence();
         System.out.println("AudioProcessor tests passed");
+    }
+
+    /** Well below the -18 dBFS compressor threshold even after +18 dB gain or +12 dB EQ. */
+    private static final double SMALL = 0.002;
+
+    private static void testControlsConstructorsDefaultToNormalMode() {
+        require(!new AudioProcessor.Controls(12, 12, 12, 18).conservative,
+                "4-argument Controls must default to normal (non-conservative) mode");
+        require(!new AudioProcessor.Controls(12, 12, 12, 18, true).conservative,
+                "5-argument Controls must default to normal (non-conservative) mode");
+        AudioProcessor.Controls six = new AudioProcessor.Controls(1, 2, 3, 4, true, true);
+        require(six.conservative && six.noiseSuppressionTestEnabled
+                        && six.lowDb == 1 && six.midDb == 2 && six.highDb == 3 && six.gainDb == 4,
+                "6-argument Controls must retain every value");
+        require(AudioProcessor.GAIN_MAX_DB == 18f && AudioProcessor.GAIN_MAX_CONSERVATIVE_DB == 12f
+                        && AudioProcessor.EQ_LIMIT_DB == 12f,
+                "processor limits must be +18 dB / +12 dB conservative / +-12 dB EQ");
+    }
+
+    private static void testConservativeGainIsCappedAt12Db() {
+        double conservative18 = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, 18, false, true));
+        double conservative12 = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, 12, false, true));
+        double normal12 = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, 12));
+        double normal18 = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, 18));
+        double flat = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, 0, false, true));
+        requireRatio(conservative18 / conservative12, 1.0, 0.01,
+                "conservative mode must cap gain 18 dB at 12 dB");
+        requireRatio(conservative12 / normal12, 1.0, 0.01,
+                "conservative mode must not change gains already within 12 dB");
+        requireRatio(normal18 / conservative18, Math.pow(10, 6.0 / 20), 0.05,
+                "normal mode 18 dB must stay 6 dB above the conservative cap");
+        requireRatio(conservative12 / flat, Math.pow(10, 12.0 / 20), 0.05,
+                "conservative mode must still apply up to 12 dB of gain");
+        double conservative40 = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, 40, false, true));
+        requireRatio(conservative40 / conservative12, 1.0, 0.01, "conservative gain 40 must equal 12");
+    }
+
+    private static void testGainIsCappedAt18Db() {
+        double normal40 = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, 40));
+        double normal18 = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, 18));
+        requireRatio(normal40 / normal18, 1.0, 0.01, "normal mode gain 40 must equal 18");
+        double negative = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, -20));
+        double zero = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, 0));
+        requireRatio(negative / zero, 1.0, 0.01, "gain must be clamped to a 0 dB floor");
+    }
+
+    private static void testEqIsCappedAt12Db() {
+        double[] frequencies = {250, 1000, 4000};
+        for (int band = 0; band < 3; band++) {
+            double frequency = frequencies[band];
+            double boost30 = level(frequency, SMALL, bandControls(band, 30));
+            double boost12 = level(frequency, SMALL, bandControls(band, 12));
+            double cut30 = level(frequency, SMALL, bandControls(band, -30));
+            double cut12 = level(frequency, SMALL, bandControls(band, -12));
+            double flat = level(frequency, SMALL, bandControls(band, 0));
+            requireRatio(boost30 / boost12, 1.0, 0.01, "EQ +30 dB must equal +12 dB at " + frequency + " Hz");
+            requireRatio(cut30 / cut12, 1.0, 0.01, "EQ -30 dB must equal -12 dB at " + frequency + " Hz");
+            require(boost12 > flat * 2.5, "EQ +12 dB must still boost at " + frequency + " Hz");
+        }
+    }
+
+    private static AudioProcessor.Controls bandControls(int band, float db) {
+        return new AudioProcessor.Controls(band == 0 ? db : 0, band == 1 ? db : 0, band == 2 ? db : 0, 0);
+    }
+
+    private static void testNonFiniteControlsBecomeZero() {
+        double flat = level(1000, SMALL, new AudioProcessor.Controls(0, 0, 0, 0));
+        require(flat > 0, "flat reference level must be non-zero");
+        float[][] cases = {
+            {Float.NaN, Float.NaN, Float.NaN, Float.NaN},
+            {Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY},
+            {Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY},
+        };
+        for (float[] c : cases) {
+            for (boolean conservative : new boolean[] {false, true}) {
+                AudioProcessor.Controls controls =
+                        new AudioProcessor.Controls(c[0], c[1], c[2], c[3], false, conservative);
+                double value = level(1000, SMALL, controls);
+                require(!Double.isNaN(value) && !Double.isInfinite(value), "non-finite controls produced NaN/Inf");
+                requireRatio(value / flat, 1.0, 0.01, "non-finite controls must behave as 0 dB");
+            }
+        }
+        // Processor state must stay finite after a NaN snapshot: a later valid snapshot still works.
+        AudioProcessor processor = new AudioProcessor(RATE);
+        short[] samples = sine(1000, 0.5, RATE / 10);
+        processor.process(samples, samples.length,
+                new AudioProcessor.Controls(Float.NaN, Float.NaN, Float.NaN, Float.NaN, false, true));
+        short[] after = sine(1000, 0.5, RATE / 10);
+        processor.process(after, after.length, new AudioProcessor.Controls(0, 0, 0, 0));
+        long energy = 0;
+        for (short s : after) energy += Math.abs((int) s);
+        require(energy > 0, "processor must keep producing audio after a NaN snapshot");
+    }
+
+    private static void testConservativeWorstCaseStaysUnderCeiling() {
+        AudioProcessor.Controls[] worst = {
+            new AudioProcessor.Controls(12, 12, 12, 18, false, true),
+            new AudioProcessor.Controls(12, 12, 12, 18, true, true),
+            new AudioProcessor.Controls(30, 30, 30, 40, false, true),
+            new AudioProcessor.Controls(30, 30, 30, 40, false, false),
+        };
+        for (AudioProcessor.Controls controls : worst) {
+            AudioProcessor processor = new AudioProcessor(RATE);
+            short[] square = new short[4096];
+            for (int i = 0; i < square.length; i++) square[i] = i % 2 == 0 ? Short.MAX_VALUE : Short.MIN_VALUE;
+            processor.process(square, square.length, controls);
+            for (short sample : square) require(Math.abs((int) sample) <= 8192, "hard ceiling exceeded (square)");
+            for (double frequency : new double[] {250, 1000, 4000}) {
+                short[] tone = sine(frequency, 1.0, RATE / 4);
+                new AudioProcessor(RATE).process(tone, tone.length, controls);
+                for (short sample : tone) {
+                    require(Math.abs((int) sample) <= 8192, "hard ceiling exceeded at " + frequency + " Hz");
+                }
+            }
+        }
+    }
+
+    private static short[] sine(double frequency, double amplitude, int length) {
+        short[] samples = new short[length];
+        for (int i = 0; i < length; i++) {
+            samples[i] = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE,
+                    Math.round(32767 * amplitude * Math.sin(2 * Math.PI * frequency * i / RATE))));
+        }
+        return samples;
+    }
+
+    private static void requireRatio(double actual, double expected, double tolerance, String message) {
+        require(Math.abs(actual / expected - 1) <= tolerance,
+                message + " (ratio " + actual + ", expected " + expected + ")");
     }
 
     private static void testInvalidSession() {
@@ -432,6 +571,124 @@ public final class AudioProcessorTest {
         require(propagated && "PF".contentEquals(flushOrder), "flush Error must propagate after pausing");
         require(cleanup.fatal() && AudioCleanup.FLUSH_FAILED.equals(cleanup.message()),
                 "stop's flush Error must be observable as fatal");
+    }
+
+    private static void testPauseErrorStillFlushes() {
+        StringBuilder order = new StringBuilder();
+        Error thrown = new AssertionError("pause died");
+        Throwable[] logged = new Throwable[1];
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures((message, error) -> logged[0] = error);
+        boolean propagated = false;
+        try {
+            AudioCleanup.pauseAndFlush(cleanup, recordingOutput(order, 'P', thrown));
+        } catch (AssertionError e) {
+            require(e == thrown, "pause Error must propagate unchanged");
+            require(e.getSuppressed().length == 0, "a successful flush must add nothing to the pause Error");
+            propagated = true;
+        }
+        require(propagated, "pause Error must not be swallowed");
+        require("PF".contentEquals(order), "flush must still run when pause throws an Error (red line 3)");
+        require(cleanup.fatal() && AudioCleanup.PAUSE_FAILED.equals(cleanup.message()),
+                "pause Error must be recorded as fatal, and a successful flush must record nothing");
+        require(logged[0] == thrown, "pause Error must be logged");
+
+        // Pause Error followed by a flush RuntimeException: both recorded, pause Error wins.
+        StringBuilder bothOrder = new StringBuilder();
+        RuntimeException flushFailure = new IllegalStateException("flush failed");
+        AudioCleanup.Failures both = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        AudioCleanup.Output output = new AudioCleanup.Output() {
+            @Override public void pause() {
+                bothOrder.append('P');
+                throw thrown;
+            }
+
+            @Override public void flush() {
+                bothOrder.append('F');
+                throw flushFailure;
+            }
+
+            @Override public void removeRoutingListener() {
+                bothOrder.append('D');
+            }
+
+            @Override public void release() {
+                bothOrder.append('R');
+            }
+        };
+        boolean bothPropagated = false;
+        try {
+            AudioCleanup.pauseAndFlush(both, output);
+        } catch (AssertionError e) {
+            require(e == thrown, "flush RuntimeException must not replace the pause Error");
+            bothPropagated = true;
+        }
+        require(bothPropagated && "PF".contentEquals(bothOrder), "flush must be attempted after a pause Error");
+        require(both.fatal() && (AudioCleanup.PAUSE_FAILED + " " + AudioCleanup.FLUSH_FAILED).equals(both.message()),
+                "pause Error and flush failure must both be recorded in order");
+
+        // Pause Error followed by a flush Error: the flush Error is kept as suppressed.
+        StringBuilder doubleOrder = new StringBuilder();
+        Error flushError = new AssertionError("flush died");
+        AudioCleanup.Failures doubleFatal = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        AudioCleanup.Output dying = new AudioCleanup.Output() {
+            @Override public void pause() {
+                doubleOrder.append('P');
+                throw thrown;
+            }
+
+            @Override public void flush() {
+                doubleOrder.append('F');
+                throw flushError;
+            }
+
+            @Override public void removeRoutingListener() {
+                doubleOrder.append('D');
+            }
+
+            @Override public void release() {
+                doubleOrder.append('R');
+            }
+        };
+        Error caught = null;
+        try {
+            AudioCleanup.pauseAndFlush(doubleFatal, dying);
+        } catch (AssertionError e) {
+            caught = e;
+        }
+        require(caught == thrown, "the pause Error must stay the primary throwable");
+        require(Arrays.asList(caught.getSuppressed()).contains(flushError),
+                "a flush Error after a pause Error must be attached as suppressed");
+        require("PF".contentEquals(doubleOrder)
+                        && (AudioCleanup.PAUSE_FAILED + " " + AudioCleanup.FLUSH_FAILED).equals(doubleFatal.message()),
+                "both fatal steps must be attempted and recorded");
+    }
+
+    private static void testReleaseOutputAfterPauseError() {
+        // Defined policy: pause Error -> flush still runs -> Error rethrown; listener
+        // removal and release are not attempted (same as an Error on detach skipping release).
+        StringBuilder order = new StringBuilder();
+        Error thrown = new AssertionError("pause died");
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        boolean propagated = false;
+        try {
+            AudioCleanup.releaseOutput(cleanup, recordingOutput(order, 'P', thrown));
+        } catch (AssertionError e) {
+            require(e == thrown, "pause Error must propagate unchanged out of releaseOutput");
+            propagated = true;
+        }
+        require(propagated, "pause Error must not be swallowed by releaseOutput");
+        require("PF".contentEquals(order),
+                "releaseOutput must flush after a pause Error and then stop before detach/release");
+        require(cleanup.fatal() && AudioCleanup.PAUSE_FAILED.equals(cleanup.message()),
+                "releaseOutput pause Error must be recorded as fatal");
+
+        StringBuilder runtimeOrder = new StringBuilder();
+        AudioCleanup.Failures runtimeCleanup = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        AudioCleanup.releaseOutput(runtimeCleanup,
+                recordingOutput(runtimeOrder, 'P', new IllegalStateException("pause")));
+        require("PFDR".contentEquals(runtimeOrder), "a pause RuntimeException must not skip any later step");
+        require(AudioCleanup.PAUSE_FAILED.equals(runtimeCleanup.message()) && !runtimeCleanup.fatal(),
+                "pause RuntimeException must be recorded as non-fatal");
     }
 
     private static void testAppendIgnoresNull() {
