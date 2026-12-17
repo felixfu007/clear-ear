@@ -34,6 +34,11 @@ final class AudioEngine {
             (message, error) -> android.util.Log.w(TAG, message, error);
     private static final int RATE = 48000;
     private static final int FRAMES = 240;
+    /** Output is interleaved stereo (L,R); one frame = 2 shorts = 4 bytes. */
+    private static final int OUT_CHANNELS = 2;
+    private static final int OUT_FRAME_BYTES = 2 * OUT_CHANNELS;
+    /** Output buffer floor in frames: 480 frames = 10 ms at 48 kHz (same as the former mono floor). */
+    private static final int OUT_BUFFER_FRAMES = FRAMES * 2;
     private final AudioManager manager;
     private final Listener listener;
     private final boolean debugBuild;
@@ -140,9 +145,13 @@ final class AudioEngine {
             callbackRegistered = true;
             int recordMin = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT);
-            int trackMin = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO,
+            int trackMin = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT);
             if (recordMin <= 0 || trackMin <= 0) throw new IllegalStateException("此裝置不支援音訊格式。");
+            // Sized in frames so latency is unchanged versus mono; rounded up to whole frames.
+            int trackFrames = Math.max((trackMin + OUT_FRAME_BYTES - 1) / OUT_FRAME_BYTES,
+                    OUT_BUFFER_FRAMES);
+            int trackBytes = trackFrames * OUT_FRAME_BYTES;
             recorder = new AudioRecord(MediaRecorder.AudioSource.MIC, RATE,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
                     Math.max(recordMin, FRAMES * 4));
@@ -157,14 +166,15 @@ final class AudioEngine {
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                     .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                    .setBufferSizeInBytes(Math.max(trackMin, FRAMES * 4))
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                    .setBufferSizeInBytes(trackBytes)
                     .setTransferMode(AudioTrack.MODE_STREAM).build();
             if (track.getState() != AudioTrack.STATE_INITIALIZED || !track.setPreferredDevice(output)) {
                 throw new IllegalStateException("無法將音訊指定到耳機。");
             }
             track.addOnRoutingChangedListener(routingListener, main);
-            short[] silence = new short[Math.max(trackMin, FRAMES * 4) / 2];
+            // Stereo silence: whole frames only (even length), never microphone audio.
+            short[] silence = new short[trackFrames * OUT_CHANNELS];
             synchronized (trackLock) {
                 if (!running) return;
                 recorder.startRecording();
@@ -194,6 +204,7 @@ final class AudioEngine {
             main.post(listener::onStarted);
             AudioProcessor processor = new AudioProcessor(RATE);
             short[] samples = new short[FRAMES];
+            short[] stereo = new short[FRAMES * OUT_CHANNELS];
             while (running) {
                 int count = recorder.read(samples, 0, samples.length, AudioRecord.READ_NON_BLOCKING);
                 if (!running) break;
@@ -203,16 +214,21 @@ final class AudioEngine {
                     Thread.sleep(2);
                     continue;
                 }
-                processor.process(samples, count, controls.get());
+                processor.processStereo(samples, count, controls.get(), stereo);
+                int total = count * OUT_CHANNELS;
                 int offset = 0;
-                while (running && offset < count) {
+                while (running && offset < total) {
                     int written;
                     synchronized (trackLock) {
                         if (!running) break;
                         if (!correctRoute()) throw new IllegalStateException("耳機音訊路由已變更。");
-                        written = track.write(samples, offset, count - offset, AudioTrack.WRITE_NON_BLOCKING);
+                        written = track.write(stereo, offset, total - offset, AudioTrack.WRITE_NON_BLOCKING);
                     }
                     if (written < 0) throw new IllegalStateException("音訊播放失敗：" + written);
+                    // A partial frame would swap L/R for the rest of the stream.
+                    if (written % OUT_CHANNELS != 0) {
+                        throw new IllegalStateException("音訊播放失敗：聲道未對齊。");
+                    }
                     offset += written;
                     if (written == 0) Thread.sleep(2);
                 }

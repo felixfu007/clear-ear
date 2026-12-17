@@ -32,6 +32,9 @@ public final class MainActivity extends Activity {
     private static final int GAIN_CONSERVATIVE_MAX = 12;
     private static final String PREF_CONSERVATIVE = "conservative_mode";
     private static final String STATE_MIGRATED_FROM = "conservative_migrated_from";
+    /** Spec balance-and-safety §2.1: b in -12..+12 dB; b > 0 attenuates left, b < 0 right. */
+    private static final int BALANCE_LIMIT = 12;
+    private static final String PREF_BALANCE = "balance";
     private TextView status;
     private Button toggle;
     private Switch noiseSuppressionSwitch;
@@ -40,6 +43,7 @@ public final class MainActivity extends Activity {
     private int low, mid, high, gain;
     private boolean noiseSuppressionTestEnabled;
     private boolean conservative;
+    private int balance;
     /** Pre-migration gain shown by C-5; 0 once the first-upgrade note is dismissed. */
     private int migratedFromGain;
     private SeekBar gainSlider;
@@ -48,6 +52,8 @@ public final class MainActivity extends Activity {
     private TextView conservativeNote;
     private LinearLayout conservativeConfirm;
     private TextView conservativeConfirmPrompt;
+    private SeekBar balanceSlider;
+    private TextView balanceLabel;
     private boolean debugBuild;
     private boolean registered;
     private String localStatusOverride;
@@ -68,6 +74,7 @@ public final class MainActivity extends Activity {
         high = clamp(readInt("high", 4), EQ_MIN, EQ_MAX);
         gain = clamp(readInt("gain", 0), GAIN_MIN, GAIN_MAX);
         loadConservativeMode(state);
+        balance = clamp(readInt(PREF_BALANCE, 0), -BALANCE_LIMIT, BALANCE_LIMIT);
         noiseSuppressionTestEnabled = debugBuild
                 && readBoolean("noise_suppression_test", false);
         updateControls();
@@ -125,6 +132,7 @@ public final class MainActivity extends Activity {
         addSlider(content, "高音", "high", EQ_MIN, EQ_MAX, high);
         addSlider(content, "放大", "gain", GAIN_MIN, gainMax(), gain);
         addConservativeModeControl(content);
+        addBalanceControl(content);
 
         TextView warning = text("使用前先將手機媒體音量調低，再慢慢調整。"
                 + "數位音量上限無法保證所有耳機的實際音壓安全。"
@@ -181,7 +189,7 @@ public final class MainActivity extends Activity {
 
     private void updateControls() {
         HearingService.CONTROLS.set(new AudioProcessor.Controls(low, mid, high, gain,
-                debugBuild && noiseSuppressionTestEnabled, conservative));
+                debugBuild && noiseSuppressionTestEnabled, conservative, balance));
     }
 
     private int gainMax() {
@@ -385,6 +393,114 @@ public final class MainActivity extends Activity {
         conservativeNote.setAccessibilityLiveRegion(announce
                 ? View.ACCESSIBILITY_LIVE_REGION_POLITE : View.ACCESSIBILITY_LIVE_REGION_NONE);
         if (!value.contentEquals(conservativeNote.getText())) conservativeNote.setText(value);
+    }
+
+    /**
+     * Spec balance-and-safety §2: centred balance slider, L/C/R scale, notes (B-8, B-9,
+     * referral line) and the "平衡置中" button. Attenuation only; the per-channel gain
+     * and limiter live in AudioProcessor (audio-dsp).
+     */
+    private void addBalanceControl(LinearLayout parent) {
+        balanceLabel = text("", 15, Color.rgb(35, 65, 57));
+        balanceLabel.setPadding(0, dp(14), 0, 0);
+        balanceLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        parent.addView(balanceLabel);
+
+        balanceSlider = new SeekBar(this);
+        balanceSlider.setMinimumHeight(dp(48));
+        balanceSlider.setMax(2 * BALANCE_LIMIT);
+        balanceSlider.setProgress(balance + BALANCE_LIMIT);
+        updateBalanceLabel(balance);
+        balanceSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                int db = progress - BALANCE_LIMIT;
+                updateBalanceLabel(db);
+                if (fromUser) setBalance(db);
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            // Spec §2.4: snap +-1 dB to centre only when a touch drag is released.
+            // TalkBack and keyboard adjustments never reach this callback, so they can
+            // still set +-1 dB exactly.
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                if (Math.abs(balance) == 1) {
+                    setBalance(0);
+                    bar.setProgress(BALANCE_LIMIT);
+                }
+            }
+        });
+        parent.addView(balanceSlider, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
+
+        LinearLayout scale = new LinearLayout(this);
+        scale.setOrientation(LinearLayout.HORIZONTAL);
+        scale.addView(balanceScaleText("左", Gravity.START), balanceScaleParams());
+        scale.addView(balanceScaleText("中", Gravity.CENTER_HORIZONTAL), balanceScaleParams());
+        scale.addView(balanceScaleText("右", Gravity.END), balanceScaleParams());
+        parent.addView(scale, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        addBalanceNote(parent, "依個人偏好調整左右兩側的音量。只會降低其中一側，不會額外放大。");
+        addBalanceNote(parent, "部分耳機或手機開啟「單聲道音訊」時，左右平衡可能沒有作用。");
+        // Referral line proposed by hearing-health-advisor, adopted by the lead
+        // 2026-12-17; placed with the balance notes so the safety warning is unchanged.
+        addBalanceNote(parent, "若經常覺得兩耳聽到的音量明顯不同，請諮詢耳鼻喉科醫師或聽力師。");
+
+        Button center = confirmButton("平衡置中");
+        center.setOnClickListener(v -> {
+            if (balance == 0) return;
+            setBalance(0);
+            balanceSlider.setProgress(BALANCE_LIMIT);
+            // Spec §2.6 (B-11): focus stays on the button, so the slider's new name is
+            // not read; announce once. Revisit when targetSdk reaches 36.
+            v.announceForAccessibility("左右平衡已置中");
+        });
+        parent.addView(center, confirmButtonParams());
+    }
+
+    /** Field, preference and CONTROLS are updated before any programmatic SeekBar change. */
+    private void setBalance(int db) {
+        balance = clamp(db, -BALANCE_LIMIT, BALANCE_LIMIT);
+        preferences.edit().putInt(PREF_BALANCE, balance).apply();
+        updateControls();
+    }
+
+    private void addBalanceNote(LinearLayout parent, String value) {
+        TextView note = text(value, 14, Color.rgb(83, 91, 87));
+        note.setPadding(0, dp(4), 0, 0);
+        parent.addView(note);
+    }
+
+    private TextView balanceScaleText(String value, int gravity) {
+        TextView view = text(value, 14, Color.rgb(35, 65, 57));
+        view.setGravity(gravity);
+        view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        return view;
+    }
+
+    private LinearLayout.LayoutParams balanceScaleParams() {
+        return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    }
+
+    /** B-1..B-3 for the visible label, B-4..B-6 for the slider's contentDescription. */
+    private void updateBalanceLabel(int db) {
+        int n = Math.abs(db);
+        String value;
+        String accessible;
+        if (db > 0) {
+            value = "左右平衡  右側較大 " + n + " dB（左側降低 " + n + " dB）";
+            accessible = "左右平衡，右側較大 " + n + " dB";
+        } else if (db < 0) {
+            value = "左右平衡  左側較大 " + n + " dB（右側降低 " + n + " dB）";
+            accessible = "左右平衡，左側較大 " + n + " dB";
+        } else {
+            value = "左右平衡  置中";
+            accessible = "左右平衡，置中";
+        }
+        if (!value.contentEquals(balanceLabel.getText())) balanceLabel.setText(value);
+        if (balanceSlider.getContentDescription() == null
+                || !accessible.contentEquals(balanceSlider.getContentDescription())) {
+            balanceSlider.setContentDescription(accessible);
+        }
     }
 
     private void addNoiseSuppressionTestControl(LinearLayout parent) {

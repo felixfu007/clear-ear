@@ -43,6 +43,12 @@ public final class AudioProcessorTest {
         testEqIsCappedAt12Db();
         testNonFiniteControlsBecomeZero();
         testConservativeWorstCaseStaysUnderCeiling();
+        testBalanceControlsAndLimits();
+        testStereoTrimCanOnlyAttenuate();
+        testStereoCenterIsTrimmedMono();
+        testStereoBalanceAttenuatesOneSide();
+        testStereoInterleavingAndBounds();
+        testStereoWorstCaseStaysUnderMonoAndCeiling();
         testInvalidSession();
         testUnsupported();
         testAvailabilityThrows();
@@ -184,6 +190,191 @@ public final class AudioProcessorTest {
                     require(Math.abs((int) sample) <= 8192, "hard ceiling exceeded at " + frequency + " Hz");
                 }
             }
+        }
+    }
+
+    private static void testBalanceControlsAndLimits() {
+        require(AudioProcessor.BALANCE_LIMIT_DB == 12f, "balance limit must be +-12 dB");
+        require(new AudioProcessor.Controls(1, 2, 3, 4).balanceDb == 0f
+                        && new AudioProcessor.Controls(1, 2, 3, 4, true).balanceDb == 0f
+                        && new AudioProcessor.Controls(1, 2, 3, 4, true, true).balanceDb == 0f,
+                "4/5/6-argument Controls must default to balance 0 dB");
+        AudioProcessor.Controls seven = new AudioProcessor.Controls(1, 2, 3, 4, true, true, -5);
+        require(seven.balanceDb == -5f && seven.conservative && seven.noiseSuppressionTestEnabled
+                        && seven.lowDb == 1 && seven.midDb == 2 && seven.highDb == 3 && seven.gainDb == 4,
+                "7-argument Controls must retain every value");
+    }
+
+    private static void testStereoTrimCanOnlyAttenuate() {
+        require(AudioProcessor.STEREO_TRIM_DB <= 0f, "STEREO_TRIM_DB must never be above 0 dB");
+        require(AudioProcessor.effectiveStereoTrimDb(AudioProcessor.STEREO_TRIM_DB)
+                        == AudioProcessor.STEREO_TRIM_DB,
+                "the configured stereo trim must be applied as-is");
+        float[] positive = {0.001f, 3f, 12f, 1000f, Float.MAX_VALUE, Float.POSITIVE_INFINITY, Float.NaN};
+        for (float trim : positive) {
+            require(AudioProcessor.effectiveStereoTrimDb(trim) == 0f,
+                    "a positive / non-finite stereo trim must never take effect: " + trim);
+        }
+        require(AudioProcessor.effectiveStereoTrimDb(-3f) == -3f, "negative trim must be kept");
+        require(AudioProcessor.effectiveStereoTrimDb(-40f) == AudioProcessor.STEREO_TRIM_MIN_DB,
+                "trim must not go below its floor");
+        require(AudioProcessor.effectiveStereoTrimDb(Float.NEGATIVE_INFINITY) == 0f,
+                "-Inf trim must become 0 dB");
+    }
+
+    /** Linear factor of the configured stereo trim (0.7071 at -3 dB). */
+    private static double trimFactor() {
+        return Math.pow(10, AudioProcessor.effectiveStereoTrimDb(AudioProcessor.STEREO_TRIM_DB) / 20.0);
+    }
+
+    private static short[] processStereo(short[] input, AudioProcessor.Controls controls) {
+        short[] mono = input.clone();
+        short[] stereo = new short[mono.length * 2];
+        new AudioProcessor(RATE).processStereo(mono, mono.length, controls, stereo);
+        require(Arrays.equals(mono, input), "processStereo must not modify its mono input");
+        return stereo;
+    }
+
+    private static short[] processMono(short[] input, AudioProcessor.Controls controls) {
+        short[] mono = input.clone();
+        new AudioProcessor(RATE).process(mono, mono.length, controls);
+        return mono;
+    }
+
+    private static double channelRms(short[] stereo, int channel) {
+        int frames = stereo.length / 2;
+        double sum = 0;
+        for (int i = frames / 2; i < frames; i++) {
+            double v = stereo[2 * i + channel];
+            sum += v * v;
+        }
+        return Math.sqrt(sum / (frames - frames / 2));
+    }
+
+    private static void testStereoCenterIsTrimmedMono() {
+        double g = trimFactor();
+        AudioProcessor.Controls[] centered = {
+            new AudioProcessor.Controls(0, 0, 0, 0),
+            new AudioProcessor.Controls(0, 0, 4, 6, false, true, 0),
+            new AudioProcessor.Controls(-3, 2, 5, 12, false, false, 0),
+        };
+        for (AudioProcessor.Controls controls : centered) {
+            // Where the mono path is below the ceiling: L = R = mono * trim (+-1 LSB of
+            // quantization). Samples clipped by mono (compressor attack transient at the
+            // start, envelope starting at 0) are only required to be no louder.
+            short[] input = sine(1000, 0.05, RATE / 2);
+            for (int i = 0; i < input.length; i++) input[i] += (short) Math.round(800 * Math.sin(i * 0.37));
+            short[] mono = processMono(input, controls);
+            short[] stereo = processStereo(input, controls);
+            int unclipped = 0;
+            int maxMono = 0;
+            for (int i = 0; i < mono.length; i++) {
+                short l = stereo[2 * i];
+                short r = stereo[2 * i + 1];
+                require(l == r, "balance 0 must give identical L and R at sample " + i);
+                require(Math.abs((int) l) <= Math.abs((int) mono[i]), "stereo must not exceed mono");
+                if (Math.abs((int) mono[i]) >= 8192) continue;
+                unclipped++;
+                maxMono = Math.max(maxMono, Math.abs((int) mono[i]));
+                require(Math.abs(l - mono[i] * g) <= 1.0,
+                        "balance 0 must equal mono x trim at sample " + i + " (L " + l + ", mono " + mono[i] + ")");
+            }
+            require(unclipped > mono.length * 0.99, "test signal must be mostly unclipped (" + unclipped + ")");
+            require(maxMono > 1000, "test signal must be audible");
+        }
+    }
+
+    private static void testStereoBalanceAttenuatesOneSide() {
+        short[] input = sine(1000, SMALL, RATE);
+        double centerRms = channelRms(processStereo(input, new AudioProcessor.Controls(0, 0, 0, 0, false, false, 0)), 0);
+        require(centerRms > 0, "centered stereo level must be non-zero");
+        double expected6 = Math.pow(10, -6.0 / 20);
+        double expected12 = Math.pow(10, -12.0 / 20);
+
+        short[] right6 = processStereo(input, new AudioProcessor.Controls(0, 0, 0, 0, false, false, 6));
+        requireRatio(channelRms(right6, 0) / channelRms(right6, 1), expected6, 0.02,
+                "balance +6 must give L/R = 0.501");
+        requireRatio(channelRms(right6, 1) / centerRms, 1.0, 0.01, "balance +6 must leave the right channel unchanged");
+
+        short[] left6 = processStereo(input, new AudioProcessor.Controls(0, 0, 0, 0, false, false, -6));
+        requireRatio(channelRms(left6, 1) / channelRms(left6, 0), expected6, 0.02,
+                "balance -6 must give R/L = 0.501");
+        requireRatio(channelRms(left6, 0) / centerRms, 1.0, 0.01, "balance -6 must leave the left channel unchanged");
+
+        for (float over : new float[] {12, 30, Float.MAX_VALUE}) {
+            short[] s = processStereo(input, new AudioProcessor.Controls(0, 0, 0, 0, false, false, over));
+            requireRatio(channelRms(s, 0) / centerRms, expected12, 0.03, "balance " + over + " must clamp to 12 dB");
+            requireRatio(channelRms(s, 1) / centerRms, 1.0, 0.01, "balance " + over + " must not boost the right");
+        }
+        for (float over : new float[] {-12, -30, -Float.MAX_VALUE}) {
+            short[] s = processStereo(input, new AudioProcessor.Controls(0, 0, 0, 0, false, false, over));
+            requireRatio(channelRms(s, 1) / centerRms, expected12, 0.03, "balance " + over + " must clamp to -12 dB");
+            requireRatio(channelRms(s, 0) / centerRms, 1.0, 0.01, "balance " + over + " must not boost the left");
+        }
+        for (float bad : new float[] {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY}) {
+            short[] s = processStereo(input, new AudioProcessor.Controls(0, 0, 0, 0, false, false, bad));
+            for (int i = 0; i < s.length; i += 2) require(s[i] == s[i + 1], "non-finite balance must behave as 0 dB");
+            requireRatio(channelRms(s, 0) / centerRms, 1.0, 0.01, "non-finite balance must behave as 0 dB");
+        }
+    }
+
+    private static void testStereoInterleavingAndBounds() {
+        // Balance +12: the left (even index) must be the attenuated channel.
+        short[] s = processStereo(sine(1000, SMALL, RATE), new AudioProcessor.Controls(0, 0, 0, 0, false, false, 12));
+        require(channelRms(s, 0) < channelRms(s, 1) * 0.3, "interleaving must be L,R (left at even indices)");
+
+        short[] mono = sine(1000, 0.1, 100);
+        short[] stereo = new short[400];
+        Arrays.fill(stereo, (short) 12345);
+        new AudioProcessor(RATE).processStereo(mono, 60, new AudioProcessor.Controls(0, 0, 0, 0), stereo);
+        for (int i = 120; i < stereo.length; i++) require(stereo[i] == 12345, "must write only 2*count shorts");
+
+        AudioProcessor processor = new AudioProcessor(RATE);
+        AudioProcessor.Controls flat = new AudioProcessor.Controls(0, 0, 0, 0);
+        expectIllegalArgument(() -> processor.processStereo(stereo, 10, flat, stereo), "same buffer");
+        expectIllegalArgument(() -> processor.processStereo(mono, 101, flat, new short[202]), "count > mono");
+        expectIllegalArgument(() -> processor.processStereo(mono, 100, flat, new short[199]), "short stereo");
+        expectIllegalArgument(() -> processor.processStereo(mono, -1, flat, new short[2]), "negative count");
+    }
+
+    private static void expectIllegalArgument(Runnable action, String message) {
+        try {
+            action.run();
+        } catch (IllegalArgumentException expected) {
+            return;
+        }
+        throw new AssertionError("expected IllegalArgumentException: " + message);
+    }
+
+    private static void testStereoWorstCaseStaysUnderMonoAndCeiling() {
+        float[] balances = {0, 1, -1, 6, -6, 12, -12, 30, -30, Float.MAX_VALUE, -Float.MAX_VALUE,
+            Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY};
+        for (boolean conservative : new boolean[] {false, true}) {
+            for (float[] eqGain : new float[][] {{12, 12, 12, 18}, {30, 30, 30, 40}}) {
+                for (float balance : balances) {
+                    AudioProcessor.Controls controls = new AudioProcessor.Controls(
+                            eqGain[0], eqGain[1], eqGain[2], eqGain[3], false, conservative, balance);
+                    short[] square = new short[4096];
+                    for (int i = 0; i < square.length; i++) square[i] = i % 2 == 0 ? Short.MAX_VALUE : Short.MIN_VALUE;
+                    requireStereoUnderMono(square, controls, "square, balance " + balance);
+                    for (double frequency : new double[] {250, 1000, 4000}) {
+                        requireStereoUnderMono(sine(frequency, 1.0, RATE / 4), controls,
+                                frequency + " Hz, balance " + balance);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void requireStereoUnderMono(short[] input, AudioProcessor.Controls controls, String label) {
+        short[] mono = processMono(input, controls);
+        short[] stereo = processStereo(input, controls);
+        for (int i = 0; i < mono.length; i++) {
+            int limit = Math.abs((int) mono[i]);
+            int l = Math.abs((int) stereo[2 * i]);
+            int r = Math.abs((int) stereo[2 * i + 1]);
+            require(l <= 8192 && r <= 8192, "stereo hard ceiling exceeded (" + label + ")");
+            require(l <= limit && r <= limit, "stereo channel louder than mono (" + label + ") at " + i);
         }
     }
 

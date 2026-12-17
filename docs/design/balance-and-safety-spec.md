@@ -52,6 +52,7 @@ Clear Ear
 左            中            右          ← 刻度文字，不進無障礙樹
 依個人偏好調整左右兩側的音量。只會降低其中一側，不會額外放大。
 部分耳機或手機開啟「單聲道音訊」時，左右平衡可能沒有作用。
+若經常覺得兩耳聽到的音量明顯不同，請諮詢耳鼻喉科醫師或聽力師。   ← B-12（2026-12-17 主管裁決新增）
 [ 平衡置中 ]
 
 [既有安全警語，原文不動]
@@ -78,6 +79,8 @@ Clear Ear
 | 步進 | 1 dB；觸控拖曳、TalkBack 調整、鍵盤方向鍵都是一次 1 dB | 設計決定 |
 | 儲存 | `SharedPreferences` 鍵 `balance`，預設 0；讀取時鉗制在 `-X..+X` | 設計決定 |
 | 生效時機 | 即時（同其他滑桿） | 增益變化的平滑方式待 audio-dsp |
+
+**與 API 契約對照（2026-12-17 確認）**：`AudioProcessor.Controls.balanceDb` 的 Javadoc 定義「正值 = 右側較大：左聲道衰減 `balanceDb`、右聲道維持 0 dB；負值 = 右聲道衰減 `|balanceDb|`；兩側都不放大」，`applyControls` 以 `left = trim − max(b,0)`、`right = trim − max(−b,0)` 實作，`BALANCE_LIMIT_DB = 12`。與本表 `b` 的方向、範圍完全一致，UI 直接把 `b` 傳入 `balanceDb`，不需要正負轉換。補充：audio-dsp 另對兩聲道共同套用 `STEREO_TRIM_DB = −3 dB`（只衰減），所以「較大的那一側維持原本輸出」應讀作「較大的那一側不受平衡影響」；B-2／B-3 寫的是兩側的相對差，仍然正確。
 
 **前提缺口**：現行 `AudioEngine` 輸出是 `CHANNEL_OUT_MONO`。要做左右平衡，必須改成立體聲輸出，這屬於音訊路徑變更，需要 audio-dsp 提案及 safety-reviewer 審查。若評估後不改成立體聲，本節整節不實作，不得做成「看得到但沒有作用」的滑桿。
 
@@ -113,7 +116,7 @@ Clear Ear
 | 滑桿可存取名稱 | 沿用既有慣例，用 `contentDescription` 同時表達名稱與目前值：`b = 0` 為「左右平衡，置中」；`b = +3` 為「左右平衡，右側較大 3 dB」；`b = -5` 為「左右平衡，左側較大 5 dB」 |
 | 標籤 `TextView` | `IMPORTANT_FOR_ACCESSIBILITY_NO`（同既有滑桿），避免重複 |
 | 值更新 | 每次值改變都同步更新 `contentDescription`，聚焦中調整時 TalkBack 讀出新值 |
-| 說明文字（兩行） | 留在無障礙樹中，可逐項讀到；不設 live region |
+| 說明文字（B-8、B-9、B-12，三個獨立 TextView） | 留在無障礙樹中，可逐項讀到；不設 live region |
 | 已知風險 | 部分 TalkBack 版本對 SeekBar 會另外讀出百分比（例如「50%」）。若實機確認有此情形，另案評估 API 30+ 改用 `setStateDescription`，並一次調整全部五支滑桿以保持一致；本規格不單獨為平衡滑桿改用不同做法 |
 
 ### 2.6 「平衡置中」按鈕
@@ -257,7 +260,7 @@ M2（不建議）：引擎內部另外做暫時衰減，滑桿值不變。缺點
 | 平衡滑桿 | 滿寬 × 48dp，`minHeight` 48dp（同既有滑桿） | — |
 | 平衡標籤 | `wrap_content`，上內距 14dp，可換行 | 15sp |
 | 刻度「左／中／右」 | 單列三格，各 `wrap_content`；橫向 `LinearLayout`，三格 weight 各 1，對齊左／中／右 | 14sp |
-| 平衡說明兩行 | `wrap_content`，可換行，上內距 4dp | 14sp |
+| 平衡說明三行（B-8、B-9、B-12） | 各自 `wrap_content`，可換行，上內距 4dp | 14sp |
 | 「平衡置中」 | `wrap_content` × `minHeight` 48dp、`minWidth` 48dp，上邊距 8dp | 原生按鈕預設 |
 | 保守模式 Switch | 滿寬 × `wrap_content`、`minHeight` 48dp，上內距 12dp | 16sp |
 | N1／N2／N3 | `wrap_content`，可換行，上內距 4dp | 14sp |
@@ -311,6 +314,7 @@ M2（不建議）：引擎內部另外做暫時衰減，滑桿值不變。缺點
 | B-9 | 平衡說明 2 | 部分耳機或手機開啟「單聲道音訊」時，左右平衡可能沒有作用。 |
 | B-10 | 置中按鈕 | 平衡置中 |
 | B-11 | 置中宣告（`announceForAccessibility`） | 左右平衡已置中 |
+| B-12 | 平衡轉介說明（獨立 `TextView`，位於 B-9 之後、「平衡置中」之前；14sp、`#535B57`；非 live region；2026-12-17 主管裁決採納 hearing-health-advisor 建議） | 若經常覺得兩耳聽到的音量明顯不同，請諮詢耳鼻喉科醫師或聽力師。 |
 | C-1 | Switch 文字 | 保守模式（放大上限 +12 dB） |
 | C-2 | N2（開啟中） | 開啟中：「放大」最多 +12 dB。 |
 | C-3 | N2（已關閉） | 已關閉：「放大」最多 +18 dB。請慢慢調整。 |
@@ -332,13 +336,13 @@ M2（不建議）：引擎內部另外做暫時衰減，滑桿值不變。缺點
 - C-4 和 C-5 的 `{old}` 必定大於 12，所以固定寫「+」。
 - H-3 的 `{to}` 若為 0，寫成「降為 0 dB」，不加「+」。
 
-禁用字詞自查：全文不包含「補償」「改善聽力」「保護聽力」「聽力安全」「安全模式」「醫療」等字眼。「保守模式」只描述上限較低，不暗示安全保證；C-6 明確說明數位上限的界限。
+禁用字詞自查：全文不包含「補償」「改善聽力」「保護聽力」「聽力安全」「安全模式」「醫療」等字眼。「保守模式」只描述上限較低，不暗示安全保證；C-6 明確說明數位上限的界限。B-12 是轉介句：只建議諮詢專業人員，不判讀、不診斷，也不暗示 App 能處理兩耳差異；它是新增的獨立文字，既有安全警語不因此改動。
 
 ---
 
 ## 8. TalkBack 瀏覽順序（新增部分）
 
-……高音滑桿 → **放大滑桿**（G-2）→ N1（僅顯示時）→ **保守模式 Switch** → N2 → N3 → N4 提示 → 「保持開啟」→「關閉保守模式」（N4 僅顯示時）→ **平衡滑桿**（B-4..6）→ B-8 → B-9 → **「平衡置中」** → 既有安全警語。
+……高音滑桿 → **放大滑桿**（G-2）→ N1（僅顯示時）→ **保守模式 Switch** → N2 → N3 → N4 提示 → 「保持開啟」→「關閉保守模式」（N4 僅顯示時）→ **平衡滑桿**（B-4..6）→ B-8 → B-9 → B-12 → **「平衡置中」** → 既有安全警語。（刻度「左／中／右」與平衡標籤不在無障礙樹中，故不出現在此順序。）
 
 自動播報來源只有以下幾個：
 
@@ -446,6 +450,32 @@ M2（不建議）：引擎內部另外做暫時衰減，滑桿值不變。缺點
   - 若按下的按鈕當時持有輸入焦點（`v.isFocused()`，鍵盤／方向鍵使用者），另呼叫 `conservativeSwitch.requestFocus()`。
 - 不新增任何 `announceForAccessibility` 或文案。「關閉保守模式」時的 N2 播報（C-3）維持不變，與開關讀出的「已關閉」一致，不矛盾。
 - 驗收：讀碼確認上述兩個呼叫只出現在 N4 按鈕路徑；實機 BS-D2 加測「按『保持開啟』後 TalkBack 焦點落在開關並讀出已開啟」。
+
+### 平衡實作核對 2026-12-17（設計師讀碼）
+
+範圍：工作樹未 commit 的 `MainActivity.java`（L35-37、L46、L55-56、L77、L135、L191-192、L398-505）、`HearingService.java` L21（`CONTROLS` 初值 `balance = 0`）。另讀 `AudioProcessor.Controls`（契約）與 `AudioEngine` 輸出聲道設定（前提）。核對者無法執行 `git diff`，以現行檔案全文比對。
+
+| ID | 判定 | 依據 |
+|---|---|---|
+| BS-06 | 符合 | `updateBalanceLabel()` 的可見標籤逐字符合 B-1..3（含兩個半形空白、全形括號）；`contentDescription` 逐字符合 B-4..6；`{n}` 用 `Math.abs`，不帶正負號。`balanceLabel` 與三個刻度 TextView 皆 `IMPORTANT_FOR_ACCESSIBILITY_NO`；B-8、B-9、B-12 未設定，留在無障礙樹中。每次 progress 改變（含程式化）都會同步標籤與名稱 |
+| BS-07 | 符合 | 吸附只寫在 `onStopTrackingTouch`（`|balance| == 1` 時先 `setBalance(0)` 再 `setProgress(12)`，欄位／偏好／`CONTROLS` 先於 SeekBar 更新）；`onStartTrackingTouch` 為空。TalkBack 的捲動／設定進度動作與鍵盤方向鍵走 `AbsSeekBar` 的 `fromUser = true` 路徑，不呼叫 tracking 回呼，可停在 ±1 dB（實機以 BS-D1 確認） |
+| BS-08 | 符合 | 「平衡置中」未設 `contentDescription`；`balance == 0` 時直接 return，不宣告；值改變時先 `setBalance(0)`、`setProgress(12)`，再 `announceForAccessibility("左右平衡已置中")`，只宣告一次 |
+| BS-10 | 符合 | 平衡區沒有新增 live region；B-12 非 live region；唯一新增的主動播報是 §8 表列的 B-11。全畫面 live region 仍為 `status`、N2（僅使用者切換時）、N4 提示 |
+| BS-11 | 符合 | B-7（左／中／右）、B-8、B-9、B-10、B-11 逐字相符；B-12 與主管裁決逐字相符。無禁用字詞。既有安全警語字串與保守模式核對時相同，未見變動；仍請 safety-reviewer 以 diff 確認 |
+| BS-12 | 符合 | 新文字全經 `text()` 以 sp 設定；無 `singleLine`／`maxLines`／`ellipsize`；「平衡置中」`setSingleLine(false)`、`setAllCaps(false)`、`minHeight`／`minWidth` 48dp、`wrap_content` 靠左、上邊距 8dp，與 §2.6、§6.1 相符；刻度列三格 weight 各 1、高度 `wrap_content`，200% 字級可換行（實機以 BS-D5 確認） |
+| BS-13 | 符合 | 只用 `#234139`（標籤、刻度）與 `#535B57`（B-8、B-9、B-12），沒有新色值 |
+| 版面順序 | 符合 | 放大 → 保守模式區（Switch、N2、N3、N4）→ 平衡標籤 → 平衡滑桿 → 刻度列 → B-8 → B-9 → B-12 → 「平衡置中」→ 既有安全警語；全部位於「開始／停止收音」之下，沒有模態元件 |
+| 方向契約 | 符合 | UI `b` 原值傳入 `Controls.balanceDb`；`b > 0` → 標籤「右側較大／左側降低」，引擎端左聲道衰減。兩邊方向一致，見 §2.1 契約對照 |
+
+實作者回報偏差的判定：
+
+1. **偏好鍵用 `balance`（派工單寫 `balance_db`）**：接受。本規格 §2.1、§9.5 指定 `balance`，規格優先；請 docs-keeper 在系統規格書記錄鍵名為 `balance`（int，-12..+12，預設 0，讀取時鉗制），派工單的 `balance_db` 不採用。
+2. **拖曳中 ±1 dB 先短暫送到 DSP，放開才歸 0**：接受。§2.4 本來就寫「放開時改為 0，並……送出控制值」，代表拖曳中的值會即時生效（同其他滑桿的即時回饋）；平衡只衰減，±1 dB 的短暫衰減不會讓任何一側變大。不需要為此延遲送值。已知連帶行為：若先用 TalkBack 設為 ±1，之後再以觸控點一下滑桿而未移動，放開時也會歸 0。這符合「觸控放開時吸附」的定義，接受，不修改。
+3. **「平衡置中」重用 `confirmButton` 樣式與 `confirmButtonParams()`**：接受。屬性與 §2.6／§6.1 完全一致，重用讓 N4 按鈕與置中按鈕外觀一致。日後若有人修改 `confirmButton()`，兩處會一起改變，屬預期。
+
+**合併前提（非實作缺陷，但必須遵守）**：目前 `AudioEngine` 的 `AudioTrack` 仍是 `CHANNEL_OUT_MONO`，尚未呼叫 `processStereo`。依 §2.1「前提缺口」與 §9.5，平衡 UI **不得早於** audio-dsp 的立體聲輸出變更合併（或兩者同一次合併），否則就是「看得到但沒有作用」的滑桿。`Controls` 的 7 參數建構子目前已存在於 `AudioProcessor.java`，編譯阻斷應已解除，但這不等於輸出端已是立體聲。
+
+android-platform 本次**無須修改**。待辦：BS-D1、BS-D4、BS-D5、BS-D6、BS-D7 需實機驗證（重點：平衡滑桿 TalkBack 是否另外讀出百分比；TalkBack 調整能否停在 ±1；B-12 在 200% 字級完整換行；右側較大 12 dB 時右耳不比置中時大聲）。
 
 ---
 

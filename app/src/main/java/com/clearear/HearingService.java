@@ -18,7 +18,7 @@ public final class HearingService extends Service {
     static final String ACTION_STATE = "com.clearear.STATE";
     static final String ACTION_STOP = "com.clearear.STOP";
     static final AtomicReference<AudioProcessor.Controls> CONTROLS =
-            new AtomicReference<>(new AudioProcessor.Controls(0, 0, 4, 0, false, true));
+            new AtomicReference<>(new AudioProcessor.Controls(0, 0, 4, 0, false, true, 0));
     static volatile boolean active;
     static volatile boolean starting;
     static volatile boolean stopping;
