@@ -22,7 +22,7 @@
 | 15 | 第三輪審查非阻擋建議 | audio-dsp／android-platform | 部分完成 | ~~pauseAndFlush 中 pause 拋 Error 會跳過 flush~~（2026-12-17 已修，含測試）；另 #13 審查 NITS：非法參數改為 0 dB 而非靜音的理由宜寫入規格 §4.3；pause 失敗後 flush 可能為 no-op（實際仍靠 release）。剩：pause Error 時 reason 可能重複一句；completeEngineStop 的 enum switch 無 default 不會警示新列舉值；HearingService 文案組合無 JVM 測試 |
 | 12 | CI Actions 版本升級 | release-engineer | 完成 | 2026-12-17 `b14250c` 升 checkout v7／setup-java v6／setup-gradle v5／setup-android v4（均 node24）；run 49948904884 兩 job 綠燈，日誌無 Node.js 20 字樣；僅剩 setup-android 內部「sdkmanager is deprecated」資訊性警告，不影響。gradle/actions v6 需同意 Gradle 商業條款（快取專有元件），屬使用者決策，暫留 v5 |
 | 13 | 安全強化：開始收音淡入＋增益平滑、嘯叫偵測自動降增益、保守模式（放大上限 +12 dB） | audio-dsp／ux-designer → android-platform → safety-reviewer | 進行中 | 使用者 2026-12-17 選定。**第一步保守模式完成**（2026-12-17）：處理器層夾限（保守 gain ≤12、EQ ±12、NaN/Inf→0）＋ UI 開關（預設開、首次升級一次性下調、開→關畫面內確認、焦點回補）＋偏好值損毀不崩潰；clean lint／debug／release、JVM 測試通過；safety-reviewer APPROVE WITH NITS；UX 驗收符合；規格書 1.3、README 同步。實機待驗 BS-D2/D4/D5/D7、遷移實聽。剩：淡入／增益平滑、嘯叫偵測（排在 #14 之後） |
-| 14 | 左右平衡（手動、只衰減、不輸入聽力數據） | audio-dsp／ux-designer → android-platform → safety-reviewer | 進行中 | 產品方向 B（見決策紀錄 2026-12-17）。設計階段；需評估立體聲輸出影響；每聲道各自限幅，不得提高既有上限；文案不得寫「補償」 |
+| 14 | 左右平衡（手動、只衰減、不輸入聽力數據） | audio-dsp／ux-designer → android-platform → safety-reviewer | 進行中 | 產品方向 B（見決策紀錄 2026-12-17）。**實作完成、待審查**，程式在分支 `wip/14-stereo-balance`（未合併 main）：processStereo（單聲道鏈一次、L/R 只衰減、各聲道 ±0.25 FS 限幅）、STEREO_TRIM_DB −3、AudioTrack 改 STEREO（緩衝以幀數維持 480 幀）、平衡 UI ±12 dB＋轉介句 B-12；本機 clean lint／debug／release、JVM 測試通過；UX 驗收符合。**待辦**：safety-reviewer 強制審查（因用量上限中斷）、docs-keeper 規格書 1.4（中斷）、合併 main。實機 S-LVL 量測程序已寫於 device-checklist §9（在該分支） |
 
 ## P2 — 卡關／休眠
 
@@ -38,3 +38,4 @@
 - 2026-12-16：使用者決定 Clear Ear 維持內部實驗用途；不對外宣稱聽損補償或聽力安全。顧問指出的數位峰值／實際聲壓界線需在系統規格中明確，DSP 數值不因本次諮詢變更。
 - 2026-12-17：經聽力健康顧問判定，使用者裁決產品方向 B：本人自用，可手動調整左右平衡與 EQ，但**不輸入聽力圖、不依聽力數據自動調整、不宣稱補償**。顧問判定越界、不做的項目：依聽力圖產生增益（含 NAL/DSL 驗配公式）、App 內聽力自測、把任何聽力檢查數值直接換算成增益。任何個人健康資料不入版控、不入文件。安全強化優先做 #13。
 - 2026-12-17：左右平衡由使用者選擇「App 內做，優先處理」（需改立體聲輸出；合併前必須實機量測單聲道→立體聲是否有 +3 dB 位準差，量測需使用者操作）。顧問意見主管採納：平衡 ±12 dB 只衰減、不允許單耳靜音；保守模式預設開啟，既有 >+12 設定僅在首次升級時降一次；嘯叫採混合模型（引擎 5–10 ms 內暫時壓低 −12 dB，同時永久調低「放大」6 dB，回升不超過新設定值），壓低中持續、60 s 內第 3 次或放大已為 0 仍嘯叫則自動停止；淡入 0.75 s 套用於每次路由確認後的開始。實作順序：保守模式＋處理器夾限 → 立體聲平衡 → 淡入／增益平滑 → 嘯叫偵測，每步獨立 commit 並經 safety-reviewer。
+- 2026-12-17：單聲道→立體聲位準差未量測前，使用者選擇保守預設：立體聲路徑一律 −3 dB（`STEREO_TRIM_DB = -3`），最差比現行小 3 dB、不會變大；之後依 device-checklist §9 S-LVL 量測確認後再決定是否改回 0（改回前需量測證據＋safety-reviewer）。S-LVL 所需 debug 測試掛勾（H1–H11）暫不實作。
