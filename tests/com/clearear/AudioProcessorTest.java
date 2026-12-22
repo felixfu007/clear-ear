@@ -44,6 +44,11 @@ public final class AudioProcessorTest {
         testNonFiniteControlsBecomeZero();
         testConservativeWorstCaseStaysUnderCeiling();
         testBalanceControlsAndLimits();
+        testControlLimitsGainCap();
+        testControlLimitsEqAndBalance();
+        testControlLimitsNoiseSuppressionTestDebugOnly();
+        testControlLimitsResolveNeverRaises();
+        testControlLimitsExtremeValues();
         testStereoTrimCanOnlyAttenuate();
         testStereoCenterIsTrimmedMono();
         testStereoBalanceAttenuatesOneSide();
@@ -203,6 +208,116 @@ public final class AudioProcessorTest {
         require(seven.balanceDb == -5f && seven.conservative && seven.noiseSuppressionTestEnabled
                         && seven.lowDb == 1 && seven.midDb == 2 && seven.highDb == 3 && seven.gainDb == 4,
                 "7-argument Controls must retain every value");
+    }
+
+    private static void testControlLimitsGainCap() {
+        require(ControlLimits.DEFAULT_CONSERVATIVE, "DEFAULT_CONSERVATIVE must be true");
+        require(ControlLimits.capGain(18, true) == 12, "conservative must cap gain 18 -> 12");
+        require(ControlLimits.capGain(18, false) == 18, "non-conservative must keep gain 18");
+        require(ControlLimits.capGain(5, true) == 5, "conservative cap must not change gain below 12");
+        require(ControlLimits.clampGain(99) == 18, "gain 99 must clamp to 18");
+        require(ControlLimits.clampGain(-5) == 0, "gain -5 must clamp to 0");
+        require(ControlLimits.resolve(0, 0, 0, 18, true, 0, false, true).gainDb == 12f,
+                "resolve must cap gain 18 -> 12 when conservative");
+        require(ControlLimits.resolve(0, 0, 0, 18, false, 0, false, true).gainDb == 18f,
+                "resolve must keep gain 18 when not conservative");
+        require(ControlLimits.resolve(0, 0, 0, 99, false, 0, false, true).gainDb == 18f,
+                "resolve must clamp gain 99 -> 18");
+        require(ControlLimits.resolve(0, 0, 0, 99, true, 0, false, true).gainDb == 12f,
+                "resolve must clamp gain 99 -> 12 when conservative");
+        require(ControlLimits.resolve(0, 0, 0, -5, true, 0, false, true).gainDb == 0f,
+                "resolve must clamp gain -5 -> 0");
+    }
+
+    private static void testControlLimitsEqAndBalance() {
+        require(ControlLimits.clampEq(99) == 12 && ControlLimits.clampEq(-99) == -12,
+                "EQ +-99 must clamp to +-12");
+        require(ControlLimits.clampBalance(99) == 12 && ControlLimits.clampBalance(-99) == -12,
+                "balance +-99 must clamp to +-12");
+        AudioProcessor.Controls high = ControlLimits.resolve(99, 99, 99, 0, false, 99, false, true);
+        require(high.lowDb == 12f && high.midDb == 12f && high.highDb == 12f && high.balanceDb == 12f,
+                "resolve must clamp EQ/balance +99 -> +12");
+        AudioProcessor.Controls low = ControlLimits.resolve(-99, -99, -99, 0, false, -99, false, true);
+        require(low.lowDb == -12f && low.midDb == -12f && low.highDb == -12f && low.balanceDb == -12f,
+                "resolve must clamp EQ/balance -99 -> -12");
+    }
+
+    private static void testControlLimitsNoiseSuppressionTestDebugOnly() {
+        require(!ControlLimits.resolve(0, 0, 0, 0, true, 0, true, false).noiseSuppressionTestEnabled,
+                "nsTest must be false on non-debug builds");
+        require(!ControlLimits.resolve(0, 0, 0, 0, true, 0, false, false).noiseSuppressionTestEnabled,
+                "nsTest off must stay off on non-debug builds");
+        require(!ControlLimits.resolve(0, 0, 0, 0, true, 0, false, true).noiseSuppressionTestEnabled,
+                "nsTest off must stay off on debug builds");
+        require(ControlLimits.resolve(0, 0, 0, 0, true, 0, true, true).noiseSuppressionTestEnabled,
+                "nsTest on must survive on debug builds");
+        require(!ControlLimits.DEFAULT_NOISE_SUPPRESSION_TEST, "DEFAULT_NOISE_SUPPRESSION_TEST must be false");
+        require(ControlLimits.resolve(0, 0, 0, 0, true, 0, false, false).conservative
+                        && !ControlLimits.resolve(0, 0, 0, 0, false, 0, false, false).conservative,
+                "resolve must pass the conservative flag through");
+        // Catches swapping the adjacent conservative / noiseSuppressionTest booleans.
+        AudioProcessor.Controls consOnly = ControlLimits.resolve(0, 0, 0, 18, true, 0, false, true);
+        require(consOnly.gainDb == 12f && consOnly.conservative && !consOnly.noiseSuppressionTestEnabled,
+                "conservative=true, nsTest=false must give gain 12, conservative, NS off");
+        AudioProcessor.Controls nsOnly = ControlLimits.resolve(0, 0, 0, 18, false, 0, true, true);
+        require(nsOnly.gainDb == 18f && !nsOnly.conservative && nsOnly.noiseSuppressionTestEnabled,
+                "conservative=false, nsTest=true must give gain 18, not conservative, NS on");
+    }
+
+    /** resolve may lower an in-range-or-above value but never raise it (only below-minimum values rise to the minimum). */
+    private static void testControlLimitsResolveNeverRaises() {
+        for (int v = -30; v <= 30; v++) {
+            for (int c = 0; c < 2; c++) {
+                boolean conservative = c == 1;
+                AudioProcessor.Controls r = ControlLimits.resolve(v, v, v, v, conservative, v, false, true);
+                if (v >= ControlLimits.EQ_MIN) {
+                    require(r.lowDb <= v && r.midDb <= v && r.highDb <= v, "resolve raised EQ " + v);
+                }
+                if (v >= -ControlLimits.BALANCE_LIMIT) {
+                    require(r.balanceDb <= v, "resolve raised balance " + v);
+                }
+                if (v >= ControlLimits.GAIN_MIN) {
+                    require(r.gainDb <= v, "resolve raised gain " + v);
+                }
+                require(r.lowDb >= -12f && r.lowDb <= 12f && r.midDb >= -12f && r.midDb <= 12f
+                                && r.highDb >= -12f && r.highDb <= 12f
+                                && r.balanceDb >= -12f && r.balanceDb <= 12f
+                                && r.gainDb >= 0f && r.gainDb <= (conservative ? 12f : 18f),
+                        "resolve output out of range for " + v);
+                if (v >= -12 && v <= 12) {
+                    require(r.lowDb == v && r.midDb == v && r.highDb == v && r.balanceDb == v,
+                            "resolve must keep in-range EQ/balance " + v);
+                }
+                for (int g = 0; g <= 18; g++) {
+                    float expected = conservative ? Math.min(g, 12) : g;
+                    require(ControlLimits.resolve(0, 0, 0, g, conservative, 0, false, true).gainDb == expected,
+                            "resolve gain " + g + " conservative=" + conservative);
+                }
+            }
+        }
+    }
+
+    private static void testControlLimitsExtremeValues() {
+        int max = Integer.MAX_VALUE, min = Integer.MIN_VALUE;
+        require(ControlLimits.clampEq(max) == 12 && ControlLimits.clampEq(min) == -12, "EQ MIN/MAX_VALUE");
+        require(ControlLimits.clampGain(max) == 18 && ControlLimits.clampGain(min) == 0, "gain MIN/MAX_VALUE");
+        require(ControlLimits.clampBalance(max) == 12 && ControlLimits.clampBalance(min) == -12,
+                "balance MIN/MAX_VALUE");
+        require(ControlLimits.capGain(max, true) == 12, "capGain MAX_VALUE conservative");
+        AudioProcessor.Controls hi = ControlLimits.resolve(max, max, max, max, true, max, true, false);
+        require(hi.lowDb == 12f && hi.midDb == 12f && hi.highDb == 12f && hi.gainDb == 12f
+                        && hi.balanceDb == 12f && !hi.noiseSuppressionTestEnabled && hi.conservative,
+                "resolve MAX_VALUE conservative");
+        AudioProcessor.Controls hiNormal = ControlLimits.resolve(max, max, max, max, false, max, false, true);
+        require(hiNormal.gainDb == 18f, "resolve MAX_VALUE non-conservative gain must be 18");
+        AudioProcessor.Controls lo = ControlLimits.resolve(min, min, min, min, false, min, false, true);
+        require(lo.lowDb == -12f && lo.midDb == -12f && lo.highDb == -12f && lo.gainDb == 0f
+                        && lo.balanceDb == -12f,
+                "resolve MIN_VALUE");
+        short[] out = processMono(sine(1000, 0.9, RATE), hi);
+        for (short sample : out) {
+            require(Math.abs((int) sample) <= 8192, "resolve(MAX_VALUE) controls exceeded hard ceiling");
+        }
     }
 
     private static void testStereoTrimCanOnlyAttenuate() {

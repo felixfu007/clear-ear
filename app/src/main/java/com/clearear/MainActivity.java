@@ -26,14 +26,16 @@ import android.widget.TextView;
 
 public final class MainActivity extends Activity {
     private static final int MIC_REQUEST = 1;
-    // Keys, ranges and safe defaults live in ControlPreferences, shared with
-    // HearingService so both read stored controls identically (backlog #16).
-    private static final int EQ_MIN = ControlPreferences.EQ_MIN, EQ_MAX = ControlPreferences.EQ_MAX;
-    private static final int GAIN_MIN = ControlPreferences.GAIN_MIN, GAIN_MAX = ControlPreferences.GAIN_MAX;
-    private static final int GAIN_CONSERVATIVE_MAX = ControlPreferences.GAIN_CONSERVATIVE_MAX;
+    // Keys live in ControlPreferences (shared with HearingService, backlog #16); ranges,
+    // defaults and clamping live in the android-free ControlLimits (backlog #15).
+    // onCreate does not call ControlPreferences.load because the conservative-mode
+    // migration must run between reading gain and the flag; keep both paths in sync.
+    private static final int EQ_MIN = ControlLimits.EQ_MIN, EQ_MAX = ControlLimits.EQ_MAX;
+    private static final int GAIN_MIN = ControlLimits.GAIN_MIN, GAIN_MAX = ControlLimits.GAIN_MAX;
+    private static final int GAIN_CONSERVATIVE_MAX = ControlLimits.GAIN_CONSERVATIVE_MAX;
     private static final String PREF_CONSERVATIVE = ControlPreferences.KEY_CONSERVATIVE;
     private static final String STATE_MIGRATED_FROM = "conservative_migrated_from";
-    private static final int BALANCE_LIMIT = ControlPreferences.BALANCE_LIMIT;
+    private static final int BALANCE_LIMIT = ControlLimits.BALANCE_LIMIT;
     private static final String PREF_BALANCE = ControlPreferences.KEY_BALANCE;
     private TextView status;
     private Button toggle;
@@ -69,15 +71,15 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         debugBuild = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         preferences = ControlPreferences.open(this);
-        low = clamp(readInt(ControlPreferences.KEY_LOW, ControlPreferences.DEFAULT_LOW), EQ_MIN, EQ_MAX);
-        mid = clamp(readInt(ControlPreferences.KEY_MID, ControlPreferences.DEFAULT_MID), EQ_MIN, EQ_MAX);
-        high = clamp(readInt(ControlPreferences.KEY_HIGH, ControlPreferences.DEFAULT_HIGH), EQ_MIN, EQ_MAX);
-        gain = clamp(readInt(ControlPreferences.KEY_GAIN, ControlPreferences.DEFAULT_GAIN), GAIN_MIN, GAIN_MAX);
+        low = ControlLimits.clampEq(readInt(ControlPreferences.KEY_LOW, ControlLimits.DEFAULT_LOW));
+        mid = ControlLimits.clampEq(readInt(ControlPreferences.KEY_MID, ControlLimits.DEFAULT_MID));
+        high = ControlLimits.clampEq(readInt(ControlPreferences.KEY_HIGH, ControlLimits.DEFAULT_HIGH));
+        gain = ControlLimits.clampGain(readInt(ControlPreferences.KEY_GAIN, ControlLimits.DEFAULT_GAIN));
         loadConservativeMode(state);
-        balance = clamp(readInt(PREF_BALANCE, ControlPreferences.DEFAULT_BALANCE),
-                -BALANCE_LIMIT, BALANCE_LIMIT);
-        noiseSuppressionTestEnabled = debugBuild
-                && readBoolean(ControlPreferences.KEY_NOISE_SUPPRESSION_TEST, false);
+        balance = ControlLimits.clampBalance(readInt(PREF_BALANCE, ControlLimits.DEFAULT_BALANCE));
+        noiseSuppressionTestEnabled = debugBuild && readBoolean(
+                ControlPreferences.KEY_NOISE_SUPPRESSION_TEST,
+                ControlLimits.DEFAULT_NOISE_SUPPRESSION_TEST);
         updateControls();
 
         ScrollView scroll = new ScrollView(this);
@@ -214,7 +216,7 @@ public final class MainActivity extends Activity {
             editor.apply();
             return;
         }
-        conservative = readBoolean(PREF_CONSERVATIVE, true);
+        conservative = readBoolean(PREF_CONSERVATIVE, ControlLimits.DEFAULT_CONSERVATIVE);
         if (conservative && gain > GAIN_CONSERVATIVE_MAX) {
             // Defensive: stored values disagree with the cap; keep field, prefs and
             // CONTROLS consistent with what the slider can show.
@@ -342,7 +344,7 @@ public final class MainActivity extends Activity {
         int old = gain;
         conservative = true;
         migratedFromGain = 0;
-        gain = Math.min(gain, GAIN_CONSERVATIVE_MAX);
+        gain = ControlLimits.capGain(gain, true);
         preferences.edit().putBoolean(PREF_CONSERVATIVE, true).putInt("gain", gain).apply();
         updateControls();
         // Only now touch the SeekBar: setMax(12) clamps progress through the
@@ -460,7 +462,7 @@ public final class MainActivity extends Activity {
 
     /** Field, preference and CONTROLS are updated before any programmatic SeekBar change. */
     private void setBalance(int db) {
-        balance = clamp(db, -BALANCE_LIMIT, BALANCE_LIMIT);
+        balance = ControlLimits.clampBalance(db);
         preferences.edit().putInt(PREF_BALANCE, balance).apply();
         updateControls();
     }
@@ -578,10 +580,6 @@ public final class MainActivity extends Activity {
 
     private boolean readBoolean(String key, boolean fallback) {
         return ControlPreferences.readBoolean(preferences, key, fallback);
-    }
-
-    private static int clamp(int value, int min, int max) {
-        return ControlPreferences.clamp(value, min, max);
     }
 
     private void startHearing() {
