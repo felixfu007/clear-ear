@@ -26,15 +26,15 @@ import android.widget.TextView;
 
 public final class MainActivity extends Activity {
     private static final int MIC_REQUEST = 1;
-    private static final int EQ_MIN = -12, EQ_MAX = 12;
-    private static final int GAIN_MIN = 0, GAIN_MAX = 18;
-    /** Spec balance-and-safety §3: "放大" cap while conservative mode is on. */
-    private static final int GAIN_CONSERVATIVE_MAX = 12;
-    private static final String PREF_CONSERVATIVE = "conservative_mode";
+    // Keys, ranges and safe defaults live in ControlPreferences, shared with
+    // HearingService so both read stored controls identically (backlog #16).
+    private static final int EQ_MIN = ControlPreferences.EQ_MIN, EQ_MAX = ControlPreferences.EQ_MAX;
+    private static final int GAIN_MIN = ControlPreferences.GAIN_MIN, GAIN_MAX = ControlPreferences.GAIN_MAX;
+    private static final int GAIN_CONSERVATIVE_MAX = ControlPreferences.GAIN_CONSERVATIVE_MAX;
+    private static final String PREF_CONSERVATIVE = ControlPreferences.KEY_CONSERVATIVE;
     private static final String STATE_MIGRATED_FROM = "conservative_migrated_from";
-    /** Spec balance-and-safety §2.1: b in -12..+12 dB; b > 0 attenuates left, b < 0 right. */
-    private static final int BALANCE_LIMIT = 12;
-    private static final String PREF_BALANCE = "balance";
+    private static final int BALANCE_LIMIT = ControlPreferences.BALANCE_LIMIT;
+    private static final String PREF_BALANCE = ControlPreferences.KEY_BALANCE;
     private TextView status;
     private Button toggle;
     private Switch noiseSuppressionSwitch;
@@ -68,15 +68,16 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         debugBuild = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
-        preferences = getSharedPreferences("controls", MODE_PRIVATE);
-        low = clamp(readInt("low", 0), EQ_MIN, EQ_MAX);
-        mid = clamp(readInt("mid", 0), EQ_MIN, EQ_MAX);
-        high = clamp(readInt("high", 4), EQ_MIN, EQ_MAX);
-        gain = clamp(readInt("gain", 0), GAIN_MIN, GAIN_MAX);
+        preferences = ControlPreferences.open(this);
+        low = clamp(readInt(ControlPreferences.KEY_LOW, ControlPreferences.DEFAULT_LOW), EQ_MIN, EQ_MAX);
+        mid = clamp(readInt(ControlPreferences.KEY_MID, ControlPreferences.DEFAULT_MID), EQ_MIN, EQ_MAX);
+        high = clamp(readInt(ControlPreferences.KEY_HIGH, ControlPreferences.DEFAULT_HIGH), EQ_MIN, EQ_MAX);
+        gain = clamp(readInt(ControlPreferences.KEY_GAIN, ControlPreferences.DEFAULT_GAIN), GAIN_MIN, GAIN_MAX);
         loadConservativeMode(state);
-        balance = clamp(readInt(PREF_BALANCE, 0), -BALANCE_LIMIT, BALANCE_LIMIT);
+        balance = clamp(readInt(PREF_BALANCE, ControlPreferences.DEFAULT_BALANCE),
+                -BALANCE_LIMIT, BALANCE_LIMIT);
         noiseSuppressionTestEnabled = debugBuild
-                && readBoolean("noise_suppression_test", false);
+                && readBoolean(ControlPreferences.KEY_NOISE_SUPPRESSION_TEST, false);
         updateControls();
 
         ScrollView scroll = new ScrollView(this);
@@ -571,26 +572,16 @@ public final class MainActivity extends Activity {
         }
     }
 
-    /** Reads an int preference; a value stored with the wrong type yields the default. */
     private int readInt(String key, int fallback) {
-        try {
-            return preferences.getInt(key, fallback);
-        } catch (ClassCastException e) {
-            return fallback;
-        }
+        return ControlPreferences.readInt(preferences, key, fallback);
     }
 
-    /** Reads a boolean preference; a value stored with the wrong type yields the default. */
     private boolean readBoolean(String key, boolean fallback) {
-        try {
-            return preferences.getBoolean(key, fallback);
-        } catch (ClassCastException e) {
-            return fallback;
-        }
+        return ControlPreferences.readBoolean(preferences, key, fallback);
     }
 
     private static int clamp(int value, int min, int max) {
-        return Math.max(min, Math.min(max, value));
+        return ControlPreferences.clamp(value, min, max);
     }
 
     private void startHearing() {

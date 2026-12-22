@@ -89,6 +89,11 @@ public final class HearingService extends Service {
         if (currentGeneration != generation) return START_NOT_STICKY;
         active = true;
         publish("正在確認耳機及麥克風…");
+        // Backlog #16: a service started without the Activity (e.g. recreated by the
+        // system) must still apply the user's stored controls. Same reader as
+        // MainActivity; it never writes. The Activity always saves before it
+        // publishes CONTROLS, so this matches what it last set.
+        CONTROLS.set(ControlPreferences.load(ControlPreferences.open(this), debugBuild));
         engine = new AudioEngine(manager, CONTROLS, debugBuild, new AudioEngine.Listener() {
             @Override public void onStarted() {
                 if (currentGeneration == generation && engine != null && !stopping) {
