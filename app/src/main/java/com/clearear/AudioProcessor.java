@@ -17,9 +17,19 @@ package com.clearear;
  * <li>{@link #processStereo} multiplies both channels by a raised-cosine fade-in
  *     (0 -> 1 over {@link #FADE_IN_SECONDS}) that starts at 0 for a new processor
  *     and again after {@link #startFadeIn}.</li>
- * <li>Stage order per channel: compressor -> x smoothed channel gain x fade ->
- *     +-CEILING hard clip (still the final stage).</li>
+ * <li>Stage order per channel: compressor -> x feedback duck -> x smoothed channel
+ *     gain x fade -> +-CEILING hard clip (still the final stage).</li>
  * </ul>
+ *
+ * <p>Backlog #13 step 3 (feedback detection, proposal v0.2 "confirm before permanent",
+ * docs/design/feedback-detection-proposal.md): a side-chain {@link FeedbackDetector}
+ * analyses the high-passed input. On a detection the duck multiplier (after the
+ * compressor, before the clip; always in [0, 1]) ramps to -12 dB within 2 ms (PROBE).
+ * Only if the input peak at that frequency then drops with the duck is it confirmed
+ * as feedback: the makeup gain is capped 6 dB lower and the confirmation counts
+ * towards the stop conditions S-a / S-b / S-c. Otherwise the sound is external: the
+ * duck recovers and nothing is reduced, counted or stopped. Everything runs on the
+ * audio thread; no allocation, no locks, no extra buffering (0 ms added latency).
  */
 final class AudioProcessor {
     /** Largest makeup gain accepted by {@link #process} in normal mode. */
@@ -57,6 +67,68 @@ final class AudioProcessor {
     private static final float GAIN_SNAP = 1e-6f;
     /** EQ dB values closer than this to their target snap to it. */
     private static final float EQ_SNAP_DB = 1e-3f;
+
+    // ---- Backlog #13 step 3: feedback ducking and confirmation (all "needs device tuning") ----
+    /** Temporary duck depth while probing / after a confirmation. */
+    static final float DUCK_DB = -12f;
+    /** Linear duck floor, 10^(-12/20) = 0.2512. */
+    static final float DUCK_GAIN = (float) Math.pow(10, DUCK_DB / 20);
+    /**
+     * Duck depth when the SAME persistent tone is probed again after an "external"
+     * verdict (proposal v0.2 D-6, pending decision). A howl whose loop gain exceeds 1
+     * by more than 12 dB can stay saturated under a -12 dB duck and show no drop; the
+     * deeper re-probe still exposes it. Set equal to DUCK_DB to disable escalation.
+     */
+    static final float DUCK_REPROBE_DB = -24f;
+    static final float DUCK_REPROBE_GAIN = (float) Math.pow(10, DUCK_REPROBE_DB / 20);
+    /** The duck reaches its floor within this time after a detection (linear ramp). */
+    static final float DUCK_RAMP_SECONDS = 0.002f;
+    /**
+     * Longest PROBE: the duck is held while waiting for the input peak to follow it.
+     * Conservative fixed upper bound covering Bluetooth loop delays up to about 280 ms
+     * (300 ms minus 10.7 ms analysis window, 5 ms hop and the 2 ms ramp).
+     */
+    static final float PROBE_WINDOW_SECONDS = 0.300f;
+    /** Confirmation: input peak drop below the probe's running maximum, in dB. */
+    static final float CONFIRM_DROP_DB = 6f;
+    /**
+     * A larger drop means the tone vanished (typically an external tone that ended);
+     * such frames do not count towards confirmation.
+     */
+    static final float CONFIRM_DROP_MAX_DB = 40f;
+    /** The tracked bin must stay this far above the band mean (tone still present). */
+    static final float CONFIRM_TONAL_DB = 6f;
+    /** Consecutive analysis frames that must meet the drop conditions. */
+    static final int CONFIRM_FRAMES = 2;
+    /** D-3: after a confirmation, hold the duck this long after the last detection. */
+    static final float CONFIRMED_HOLD_SECONDS = 0.100f;
+    /** Permanent makeup gain reduction per confirmed event (whole dB). */
+    static final int FEEDBACK_GAIN_STEP_DB = 6;
+    /** S-a: still detected this long after a confirmation (plus the loop allowance). */
+    static final float STOP_PERSISTENT_SECONDS = 0.5f;
+    /** Loop-delay allowance added to S-a (Bluetooth loops are 150-250 ms or more). */
+    static final float LOOP_ALLOWANCE_SECONDS = 0.3f;
+    /** S-b: the third confirmation within this window stops. */
+    static final float STOP_REPEAT_WINDOW_SECONDS = 60f;
+    /** After an "external" verdict the same tone may be re-probed after this time. */
+    static final float REPROBE_SECONDS = 1.0f;
+    /** Bins around a locked (external) tone that are ignored until it ends. */
+    static final int LOCK_BIN_TOLERANCE = 2;
+    /** Frames without a candidate near the locked bin before the lock is released. */
+    static final int LOCK_MISS_FRAMES = 2;
+    /** Stop reason passed to the UI (ux-designer D-4, no "已停止。" prefix). */
+    static final String FEEDBACK_STOP_REASON =
+            "持續偵測到疑似嘯叫，已自動停止收音。請確認耳機戴好，再重新開始。";
+    static final int STOP_NONE = 0;
+    /** S-a: still detected >= 0.5 s + loop allowance after a confirmation, duck never released. */
+    static final int STOP_PERSISTENT = 1;
+    /** S-b: third confirmation within 60 s. */
+    static final int STOP_REPEATED = 2;
+    /** S-c: confirmation while the makeup gain is already 0 dB. */
+    static final int STOP_GAIN_ZERO = 3;
+    static final int FEEDBACK_IDLE = 0;
+    static final int FEEDBACK_PROBE = 1;
+    static final int FEEDBACK_CONFIRMED = 2;
 
     /**
      * Immutable control snapshot published by the UI. Values are stored as given;
@@ -133,8 +205,65 @@ final class AudioProcessor {
     private int eqCountdown;
     /** Samples already faded since the last (re)start; >= fadeLength means fade done. */
     private int fadePosition;
+    /** Clamped makeup gain target of the current snapshot in dB (after the feedback cap). */
+    private float gainTargetDb;
 
+    // Feedback state (audio thread only; plain fields, no cross-thread access).
+    private final boolean feedbackProtection;
+    private final FeedbackDetector detector;
+    private final int rampSamples;
+    /** Current duck floor and linear ramp step (floor reached in DUCK_RAMP_SECONDS from 1). */
+    private float duckFloor = DUCK_GAIN;
+    private float duckStep;
+    /** Bin of a locked tone whose lock ran out by time (same tone still present), or -1. */
+    private int reprobeBin = -1;
+    private final long probeWindowSamples;
+    private final long holdSamples;
+    private final long persistentStopSamples;
+    private final long repeatWindowSamples;
+    private final long reprobeSamples;
+    /** Samples processed by the mono chain (audio-time clock; never wall time). */
+    private long clock;
+    private float duck = 1f;
+    private boolean duckDown;
+    private int feedbackState = FEEDBACK_IDLE;
+    private int trackBin = -1;
+    /** PROBE reference: lowest level of the tone over the frames that detected it. */
+    private float probeReferenceDb;
+    private int dropFrames;
+    private long probeStart = -1;
+    private long confirmTime = -1;
+    private long holdUntil;
+    private int lockBin = -1;
+    private long lockUntil;
+    private int lockMisses;
+    /** Sample times of the two most recent confirmations (older first); -1 = none. */
+    private long confirmOlder = -1;
+    private long confirmNewer = -1;
+    private int eventCount;
+    private int probeCount;
+    private int externalCount;
+    private boolean capActive;
+    private int capDb = -1;
+    private boolean stopRequested;
+    private int stopCause = STOP_NONE;
+
+    /**
+     * Processor WITHOUT feedback detection (duck stays 1, never stops): the pre-#13-step-3
+     * behaviour, kept for the JVM reference tests that measure exact steady-tone levels.
+     * Production (AudioEngine) must use {@code AudioProcessor(rate, true)}.
+     */
     AudioProcessor(int sampleRate) {
+        this(sampleRate, false);
+    }
+
+    /**
+     * @param feedbackProtection true enables the feedback detector, the duck and the
+     *        confirmation / stop state machine (backlog #13 step 3). It can only make
+     *        the output quieter or request a stop; it never makes anything louder.
+     */
+    AudioProcessor(int sampleRate, boolean feedbackProtection) {
+        this.feedbackProtection = feedbackProtection;
         this.sampleRate = sampleRate;
         highPass.highPass(sampleRate, 100);
         low = new PeakBand(250);
@@ -148,6 +277,15 @@ final class AudioProcessor {
         eqFallStep = onePoleStep(EQ_UPDATE_INTERVAL, SMOOTH_FALL_SECONDS, sampleRate);
         fadeLength = Math.max(1, Math.round(FADE_IN_SECONDS * sampleRate));
         fadePosition = 0; // a new processor always starts silent and fades in
+        detector = new FeedbackDetector(sampleRate);
+        rampSamples = Math.max(1, Math.round(DUCK_RAMP_SECONDS * sampleRate));
+        duckStep = (1f - DUCK_GAIN) / rampSamples;
+        probeWindowSamples = Math.round(PROBE_WINDOW_SECONDS * (double) sampleRate);
+        holdSamples = Math.round(CONFIRMED_HOLD_SECONDS * (double) sampleRate);
+        persistentStopSamples = Math.round(
+                (STOP_PERSISTENT_SECONDS + LOOP_ALLOWANCE_SECONDS) * (double) sampleRate);
+        repeatWindowSamples = Math.round(STOP_REPEAT_WINDOW_SECONDS * (double) sampleRate);
+        reprobeSamples = Math.round(REPROBE_SECONDS * (double) sampleRate);
     }
 
     /**
@@ -208,7 +346,18 @@ final class AudioProcessor {
         mid.target = clampDb(controls.midDb, -EQ_LIMIT_DB, EQ_LIMIT_DB);
         high.target = clampDb(controls.highDb, -EQ_LIMIT_DB, EQ_LIMIT_DB);
         float gainLimit = controls.conservative ? GAIN_MAX_CONSERVATIVE_DB : GAIN_MAX_DB;
-        gainTarget = (float) Math.pow(10, clampDb(controls.gainDb, 0f, gainLimit) / 20);
+        float gainDb = clampDb(controls.gainDb, 0f, gainLimit);
+        if (capActive) {
+            // Feedback cap: a snapshot at or below the cap means the UI (or the user)
+            // adopted it, so the cap is released; anything above stays at the cap.
+            if (gainDb <= capDb) {
+                capActive = false;
+            } else {
+                gainDb = capDb;
+            }
+        }
+        gainTargetDb = gainDb;
+        gainTarget = (float) Math.pow(10, gainDb / 20);
         float balance = clampDb(controls.balanceDb, -BALANCE_LIMIT_DB, BALANCE_LIMIT_DB);
         float trim = effectiveStereoTrimDb(STEREO_TRIM_DB);
         leftTarget = attenuation(trim - Math.max(balance, 0f));
@@ -227,13 +376,17 @@ final class AudioProcessor {
             // while smoothing: e.g. turning conservative mode on drops 18 dB to 12 dB
             // at once (only ever quieter). Gain targets never exceed their cap.
             gain = Math.min(gain, (float) Math.pow(10, gainLimit / 20));
+            if (capActive) gain = Math.min(gain, gainTarget);
             eqMoving = true;
             eqCountdown = 0;
         }
         previous = controls;
     }
 
-    /** High-pass, EQ, gain and compressor for one sample; callers apply the ceiling. */
+    /**
+     * High-pass, feedback side chain, EQ, gain, compressor and feedback duck for one
+     * sample; callers apply the ceiling.
+     */
     private float shape(short sample) {
         if (eqMoving && --eqCountdown <= 0) {
             eqCountdown = EQ_UPDATE_INTERVAL;
@@ -242,18 +395,169 @@ final class AudioProcessor {
             boolean highMoving = high.step();
             eqMoving = lowMoving || midMoving || highMoving;
         }
-        gain = approach(gain, gainTarget, riseStep, fallStep, GAIN_SNAP);
         float value = sample / 32768f;
-        value = high.process(mid.process(low.process(highPass.process(value)))) * gain;
+        float highPassed = highPass.process(value);
+        clock++;
+        // Side chain (read-only on the signal): analyses every hop; a decision made
+        // here takes effect on this very sample (duck, gain cap).
+        if (feedbackProtection && detector.push(highPassed)) onAnalysis();
+        gain = approach(gain, gainTarget, riseStep, fallStep, GAIN_SNAP);
+        value = high.process(mid.process(low.process(highPassed))) * gain;
         float magnitude = Math.abs(value);
         float coefficient = magnitude > envelope ? attack : release;
         envelope = coefficient * envelope + (1 - coefficient) * magnitude;
         // Above -18 dBFS, compress at 4:1; the final clip is independent of the envelope.
-        float threshold = 0.1259f;
-        if (envelope > threshold) {
-            value *= (float) Math.pow(envelope / threshold, -0.75);
+        if (envelope > COMPRESSOR_THRESHOLD) {
+            value *= (float) Math.pow(envelope / COMPRESSOR_THRESHOLD, -0.75);
         }
-        return value;
+        // Feedback duck: after the compressor (so the compressor cannot undo it), before
+        // the channel gains and the final clip. Always in [0, 1]: only ever quieter.
+        if (duckDown) {
+            // Never moves up while ducking (already below a shallower new floor: stay).
+            if (duck > duckFloor) duck = Math.max(duckFloor, duck - duckStep);
+        } else {
+            duck = Math.min(1f, approach(duck, 1f, riseStep, fallStep, GAIN_SNAP));
+        }
+        return value * duck;
+    }
+
+    private static final float COMPRESSOR_THRESHOLD = 0.1259f;
+
+    /** Feedback state machine; called once per analysis frame (every 5 ms). */
+    private void onAnalysis() {
+        if (stopRequested) return;
+        FeedbackDetector d = detector;
+        int bin = d.peakBin();
+        boolean candidate = d.shapeOk()
+                && d.peakLevelDb() >= FeedbackDetector.INPUT_GATE_DB
+                && d.peakLevelDb() + outputOffsetDb(bin) >= FeedbackDetector.OUTPUT_GATE_DB;
+        boolean judged = d.track(candidate, bin);
+        switch (feedbackState) {
+            case FEEDBACK_IDLE:
+                if (lockBin >= 0) {
+                    boolean nearLock = candidate && Math.abs(bin - lockBin) <= LOCK_BIN_TOLERANCE;
+                    lockMisses = nearLock ? 0 : lockMisses + 1;
+                    if (lockMisses >= LOCK_MISS_FRAMES) {
+                        lockBin = -1; // the tone ended: a later tone is a new first probe
+                        reprobeBin = -1;
+                    } else if (clock >= lockUntil) {
+                        reprobeBin = lockBin; // same tone still present: re-probe deeper
+                        lockBin = -1;
+                    }
+                } else if (reprobeBin >= 0 && !(candidate
+                        && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE)) {
+                    reprobeBin = -1;
+                }
+                if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)) {
+                    boolean deep = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE;
+                    reprobeBin = -1;
+                    feedbackState = FEEDBACK_PROBE;
+                    trackBin = bin;
+                    probeReferenceDb = d.recentMinLevelDb();
+                    dropFrames = 0;
+                    probeStart = clock;
+                    setDuckFloor(deep ? DUCK_REPROBE_GAIN : DUCK_GAIN);
+                    duckDown = true;
+                    probeCount++;
+                }
+                break;
+            case FEEDBACK_PROBE: {
+                // Drop below the tone's own floor before the probe: a duck-caused drop of a
+                // feedback tone (~12 dB step one loop delay later) qualifies; the natural
+                // wobble of an external tone (within its pre-probe range) does not.
+                float level = d.binLevelDb(trackBin);
+                float drop = probeReferenceDb - level;
+                boolean dropping = drop >= CONFIRM_DROP_DB && drop <= CONFIRM_DROP_MAX_DB
+                        && d.binTonal(trackBin, CONFIRM_TONAL_DB);
+                dropFrames = dropping ? dropFrames + 1 : 0;
+                if (dropFrames >= CONFIRM_FRAMES) {
+                    confirm();
+                } else if (clock - probeStart >= probeWindowSamples) {
+                    // The peak did not follow the duck: external sound. Recover quickly,
+                    // reduce nothing, count nothing; ignore this tone until it ends or
+                    // REPROBE_SECONDS pass (then it is probed again).
+                    feedbackState = FEEDBACK_IDLE;
+                    duckDown = false;
+                    lockBin = trackBin;
+                    lockUntil = clock + reprobeSamples;
+                    lockMisses = 0;
+                    externalCount++;
+                }
+                break;
+            }
+            default: // FEEDBACK_CONFIRMED
+                if (judged) {
+                    holdUntil = clock + holdSamples;
+                    duckDown = true;
+                    // S-a: detected without any gap >= the hold since the confirmation
+                    // (a gap would have ended this state), i.e. the duck never started to
+                    // recover, and still detected 0.5 s + loop allowance later.
+                    if (clock - confirmTime >= persistentStopSamples) requestStop(STOP_PERSISTENT);
+                } else if (clock >= holdUntil) {
+                    // Hold over: recover (tau 50 ms) towards 1; the gain cap stays. A later
+                    // detection starts a new PROBE and, if confirmed, a new event.
+                    duckDown = false;
+                    feedbackState = FEEDBACK_IDLE;
+                }
+                break;
+        }
+    }
+
+    /** Confirmed feedback: count, check S-b / S-c, else cap the makeup gain 6 dB lower. */
+    private void confirm() {
+        if (confirmOlder >= 0 && clock - confirmOlder <= repeatWindowSamples) {
+            requestStop(STOP_REPEATED);
+            return;
+        }
+        if (gainTargetDb <= 1e-3f) {
+            requestStop(STOP_GAIN_ZERO);
+            return;
+        }
+        confirmOlder = confirmNewer;
+        confirmNewer = clock;
+        eventCount++;
+        capDb = Math.max(0, (int) Math.floor(gainTargetDb - FEEDBACK_GAIN_STEP_DB + 1e-3f));
+        capActive = true;
+        gainTargetDb = capDb;
+        gainTarget = (float) Math.pow(10, capDb / 20f);
+        gain = Math.min(gain, gainTarget);
+        feedbackState = FEEDBACK_CONFIRMED;
+        confirmTime = clock;
+        holdUntil = clock + holdSamples;
+        duckDown = true;
+    }
+
+    /** Latches the stop request; the duck then ramps to 0 (only ever quieter). */
+    private void requestStop(int cause) {
+        stopRequested = true;
+        stopCause = cause;
+        setDuckFloor(0f);
+        duckDown = true;
+    }
+
+    /** New duck floor in (0, 1); the linear ramp from 1 to it takes DUCK_RAMP_SECONDS. */
+    private void setDuckFloor(float floor) {
+        duckFloor = floor;
+        duckStep = (1f - floor) / rampSamples;
+    }
+
+    /**
+     * Estimated gain from the analysed (high-passed) input to the pre-duck output at
+     * {@code bin}: current EQ response + smoothed makeup gain + current compressor gain.
+     * The stereo trim (-3 dB) and balance are deliberately left out (overestimates the
+     * output, i.e. errs towards probing). Allocation-free; once per analysis frame.
+     */
+    private float outputOffsetDb(int bin) {
+        double c1 = detector.cos(bin), s1 = detector.sin(bin);
+        double c2 = detector.cos(2 * bin), s2 = detector.sin(2 * bin);
+        double eq = low.filter.magnitudeSquared(c1, s1, c2, s2)
+                * mid.filter.magnitudeSquared(c1, s1, c2, s2)
+                * high.filter.magnitudeSquared(c1, s1, c2, s2);
+        double db = 10 * Math.log10(Math.max(eq, 1e-30)) + 20 * Math.log10(Math.max(gain, 1e-9f));
+        if (envelope > COMPRESSOR_THRESHOLD) {
+            db += -0.75 * 20 * Math.log10(envelope / COMPRESSOR_THRESHOLD);
+        }
+        return (float) db;
     }
 
     /**
@@ -321,6 +625,69 @@ final class AudioProcessor {
     /** Applied (smoothed) EQ dB: band 0 = 250 Hz, 1 = 1 kHz, 2 = 4 kHz. */
     float smoothedEqDb(int band) {
         return band == 0 ? low.current : band == 1 ? mid.current : high.current;
+    }
+
+    // ---- Feedback query interface (audio thread; allocation-free; no side effects) ----
+    // Intended for the next stage: AudioEngine polls these after processStereo on the
+    // audio thread and hands the result to the main thread itself.
+
+    /**
+     * Number of confirmed feedback events so far (each one asked for a permanent 6 dB
+     * makeup gain reduction). Monotonic; does not increase on the stopping confirmation.
+     */
+    int feedbackEventCount() {
+        return eventCount;
+    }
+
+    /**
+     * Makeup gain (whole dB, >= 0) requested by the latest confirmed event, or -1 if
+     * none yet. The processor already applies it as a cap until a snapshot at or
+     * below it arrives.
+     */
+    int feedbackGainCapDb() {
+        return capDb;
+    }
+
+    /** True once S-a, S-b or S-c fired; latched. The output then ramps to silence. */
+    boolean feedbackStopRequested() {
+        return stopRequested;
+    }
+
+    /** {@link #STOP_NONE}, {@link #STOP_PERSISTENT}, {@link #STOP_REPEATED} or {@link #STOP_GAIN_ZERO}. */
+    int feedbackStopCause() {
+        return stopCause;
+    }
+
+    // Test views.
+    float duckGain() {
+        return duck;
+    }
+
+    int feedbackState() {
+        return feedbackState;
+    }
+
+    int feedbackProbeCount() {
+        return probeCount;
+    }
+
+    int feedbackExternalCount() {
+        return externalCount;
+    }
+
+    /** Sample index (1-based clock) at which the latest PROBE started, or -1. */
+    long feedbackLastProbeSample() {
+        return probeStart;
+    }
+
+    /** Samples processed so far by the mono chain. */
+    long processedSamples() {
+        return clock;
+    }
+
+    /** FFT bin of the latest probed tone, or -1 (bin width = sampleRate / 512). */
+    int feedbackTrackBin() {
+        return trackBin;
     }
 
     /** Stereo trim actually applied: clamped to [STEREO_TRIM_MIN_DB, 0]; NaN/Inf become 0. */
@@ -400,6 +767,13 @@ final class AudioProcessor {
                     1 + alpha / a, -2 * cos, 1 - alpha / a);
         }
 
+        /** |H(e^jw)|^2 given cos/sin of w and 2w. Allocation-free. */
+        double magnitudeSquared(double c1, double s1, double c2, double s2) {
+            double nr = b0 + b1 * c1 + b2 * c2, ni = b1 * s1 + b2 * s2;
+            double dr = 1 + a1 * c1 + a2 * c2, di = a1 * s1 + a2 * s2;
+            return (nr * nr + ni * ni) / (dr * dr + di * di);
+        }
+
         private void set(double b0, double b1, double b2, double a0, double a1, double a2) {
             this.b0 = b0 / a0;
             this.b1 = b1 / a0;
@@ -415,6 +789,230 @@ final class AudioProcessor {
             y2 = y1;
             y1 = output;
             return (float) output;
+        }
+    }
+
+    /**
+     * Side-chain spectral peak detector (proposal v0.2 section 1). Every {@link #HOP}
+     * samples it windows the latest {@link #N} high-passed input samples (Hann), runs an
+     * in-place radix-2 FFT and evaluates, in 300 Hz..10 kHz: peak-to-average (PAPR),
+     * peak-to-neighbour (PNPR, +-3..+-12 bins) and peak-to-harmonic (PHPR: 2nd harmonic
+     * and sub-harmonic) ratios. {@link #track} adds the persistence (M frames within
+     * +-1 bin) and non-decay conditions. All arrays are allocated in the constructor;
+     * {@link #push} and every query are allocation-free. Thresholds need device tuning.
+     */
+    static final class FeedbackDetector {
+        static final int N = 512;
+        static final float PAPR_DB = 10f;
+        static final float PNPR_DB = 20f;
+        static final float PHPR_DB = 12f;
+        static final int NEIGHBOUR_MIN = 3;
+        static final int NEIGHBOUR_MAX = 12;
+        static final int PERSIST_FRAMES = 4;
+        static final int FREQUENCY_TOLERANCE_BINS = 1;
+        static final float NON_DECAY_DB = 3f;
+        /** B-1: input floor (dBFS peak amplitude at the analysed input). */
+        static final float INPUT_GATE_DB = -60f;
+        /** B-1: estimated pre-duck output level gate (dBFS); ceiling is -12 dBFS. */
+        static final float OUTPUT_GATE_DB = -30f;
+        /** 10 * log10 of the amplitude scale (N / 4)^2 for a Hann window. */
+        private static final float AMPLITUDE_DB = (float) (20 * Math.log10(N / 4.0));
+
+        final int hop;
+        private final int bandLow;
+        private final int bandHigh;
+        private final float[] ring = new float[N];
+        private final float[] window = new float[N];
+        private final float[] re = new float[N];
+        private final float[] im = new float[N];
+        private final float[] power = new float[N / 2 + 1];
+        private final float[] cosTable = new float[N / 2];
+        private final float[] sinTable = new float[N / 2];
+        private final int[] reverse = new int[N];
+        /**
+         * The zero-initialised ring counts as already full: a fresh detector behaves
+         * exactly like one that has seen digital silence (keeps the "silence prefix is
+         * bit-identical to a fresh processor" property the JVM tests rely on).
+         */
+        private int ringPos;
+        private int hopCount;
+        // Latest analysis frame.
+        private float mean;
+        private int peakBin = -1;
+        private float peakLevelDb = -200f;
+        private boolean shapeOk;
+        // Persistence; non-decay compares with the level PERSIST_FRAMES - 1 frames ago.
+        private int persist;
+        private int persistBin = -1;
+        private final float[] history = new float[PERSIST_FRAMES];
+        private int historyPos;
+
+        FeedbackDetector(int sampleRate) {
+            hop = Math.max(1, Math.round(0.005f * sampleRate));
+            bandLow = Math.max(NEIGHBOUR_MIN + 1, (int) Math.ceil(300.0 * N / sampleRate));
+            // 2 * bandHigh + 1 must stay inside the twiddle and power tables.
+            bandHigh = Math.min(N / 4 - 1, (int) Math.floor(10000.0 * N / sampleRate));
+            for (int i = 0; i < N; i++) window[i] = (float) (0.5 * (1 - Math.cos(2 * Math.PI * i / N)));
+            for (int k = 0; k < N / 2; k++) {
+                cosTable[k] = (float) Math.cos(2 * Math.PI * k / N);
+                sinTable[k] = (float) Math.sin(2 * Math.PI * k / N);
+            }
+            int bits = Integer.numberOfTrailingZeros(N);
+            for (int i = 0; i < N; i++) reverse[i] = Integer.reverse(i) >>> (32 - bits);
+        }
+
+        /** Adds one sample; returns true when a new analysis frame was computed. */
+        boolean push(float sample) {
+            ring[ringPos] = sample;
+            ringPos = (ringPos + 1) & (N - 1);
+            if (++hopCount < hop) return false;
+            hopCount = 0;
+            analyse();
+            return true;
+        }
+
+        private void analyse() {
+            for (int i = 0, p = ringPos; i < N; i++, p = (p + 1) & (N - 1)) {
+                re[i] = ring[p] * window[i];
+                im[i] = 0f;
+            }
+            fft();
+            for (int k = 0; k <= N / 2; k++) power[k] = re[k] * re[k] + im[k] * im[k];
+            double sum = 0;
+            int best = bandLow;
+            for (int k = bandLow; k <= bandHigh; k++) {
+                sum += power[k];
+                if (power[k] > power[best]) best = k;
+            }
+            mean = (float) (sum / (bandHigh - bandLow + 1));
+            peakBin = best;
+            float peak = power[best];
+            peakLevelDb = levelDb(peak);
+            float neighbour = 0f;
+            for (int d = NEIGHBOUR_MIN; d <= NEIGHBOUR_MAX; d++) {
+                if (best - d >= 1) neighbour = Math.max(neighbour, power[best - d]);
+                if (best + d <= N / 2) neighbour = Math.max(neighbour, power[best + d]);
+            }
+            float second = max3(2 * best);
+            float sub = 0f;
+            if (best / 2 >= bandLow) sub = Math.max(max3(best / 2), max3((best + 1) / 2));
+            shapeOk = peak > 0f
+                    && peak >= mean * dbToPower(PAPR_DB)
+                    && peak >= neighbour * dbToPower(PNPR_DB)
+                    && peak >= second * dbToPower(PHPR_DB)
+                    && peak >= sub * dbToPower(PHPR_DB);
+        }
+
+        /**
+         * Persistence and non-decay: returns true ("detected") when the gated candidate
+         * has held within +-1 bin for PERSIST_FRAMES frames and its level has not fallen
+         * by more than NON_DECAY_DB over the last PERSIST_FRAMES - 1 frames (15 ms).
+         * The comparison slides, so a tone that steps down and then holds steady at the
+         * lower level is detected again after PERSIST_FRAMES - 1 frames.
+         */
+        boolean track(boolean candidate, int bin) {
+            if (!candidate) {
+                persist = 0;
+                persistBin = -1;
+                return false;
+            }
+            if (persist > 0 && Math.abs(bin - persistBin) <= FREQUENCY_TOLERANCE_BINS) {
+                persist++;
+            } else {
+                persist = 1;
+            }
+            persistBin = bin;
+            // Ring of the last PERSIST_FRAMES candidate levels; after the write the next
+            // slot holds the level PERSIST_FRAMES - 1 frames ago (same track once
+            // persist >= PERSIST_FRAMES, because only candidate frames are written).
+            history[historyPos] = peakLevelDb;
+            historyPos = (historyPos + 1) % PERSIST_FRAMES;
+            float earlier = history[historyPos];
+            return persist >= PERSIST_FRAMES && peakLevelDb >= earlier - NON_DECAY_DB;
+        }
+
+        /**
+         * Lowest peak level over the last PERSIST_FRAMES candidate frames (the frames
+         * that made the current detection); the PROBE drop is measured from it.
+         */
+        float recentMinLevelDb() {
+            float m = history[0];
+            for (int i = 1; i < PERSIST_FRAMES; i++) m = Math.min(m, history[i]);
+            return m;
+        }
+
+        /** Level (dBFS peak amplitude) of the strongest of bins k-1..k+1. */
+        float binLevelDb(int k) {
+            return levelDb(max3(k));
+        }
+
+        /** True if the strongest of bins k-1..k+1 is at least {@code db} above the band mean. */
+        boolean binTonal(int k, float db) {
+            return max3(k) >= mean * dbToPower(db) && max3(k) > 0f;
+        }
+
+        int peakBin() {
+            return peakBin;
+        }
+
+        float peakLevelDb() {
+            return peakLevelDb;
+        }
+
+        boolean shapeOk() {
+            return shapeOk;
+        }
+
+        /** cos(2 pi k / N) for 0 <= k < N / 2. */
+        double cos(int k) {
+            return cosTable[k];
+        }
+
+        double sin(int k) {
+            return sinTable[k];
+        }
+
+        private float max3(int k) {
+            float m = 0f;
+            for (int i = k - 1; i <= k + 1; i++) {
+                if (i >= 1 && i <= N / 2) m = Math.max(m, power[i]);
+            }
+            return m;
+        }
+
+        private static float levelDb(float p) {
+            return (float) (10 * Math.log10(Math.max(p, 1e-30f))) - AMPLITUDE_DB;
+        }
+
+        private static float dbToPower(float db) {
+            return (float) Math.pow(10, db / 10);
+        }
+
+        /** In-place iterative radix-2 FFT of re/im (length N). */
+        private void fft() {
+            for (int i = 0; i < N; i++) {
+                int j = reverse[i];
+                if (j > i) {
+                    float t = re[i]; re[i] = re[j]; re[j] = t;
+                    t = im[i]; im[i] = im[j]; im[j] = t;
+                }
+            }
+            for (int size = 2; size <= N; size <<= 1) {
+                int half = size >> 1;
+                int step = N / size;
+                for (int start = 0; start < N; start += size) {
+                    for (int k = 0, t = 0; k < half; k++, t += step) {
+                        float c = cosTable[t], s = sinTable[t];
+                        int a = start + k, b = a + half;
+                        float tr = re[b] * c + im[b] * s;
+                        float ti = im[b] * c - re[b] * s;
+                        re[b] = re[a] - tr;
+                        im[b] = im[a] - ti;
+                        re[a] += tr;
+                        im[a] += ti;
+                    }
+                }
+            }
         }
     }
 }

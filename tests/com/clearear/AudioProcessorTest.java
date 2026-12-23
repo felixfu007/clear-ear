@@ -94,6 +94,23 @@ public final class AudioProcessorTest {
         testStopMessageDeduplicatesRepeatedPauseFailure();
         testStopMessageDeduplicatesRepeatedFlushFailure();
         testStopMessageKeepsDistinctSentences();
+        testFeedbackConstants();
+        testFeedbackDisabledByDefaultConstructor();
+        testFeedbackClosedLoopConfirmsAndReducesOnce();
+        testFeedbackClosedLoopBluetoothDelayConfirmsWithinWindow();
+        testFeedbackDuckTimingAndRange();
+        testFeedbackExternalSteadyToneOnlyDucks();
+        testFeedbackTemporal3AlarmOnlyDucks();
+        testFeedbackTemporal4AlarmOnlyDucks();
+        testFeedbackWhistleOnlyDucks();
+        testFeedbackSquareWave520HzNotProbed();
+        testFeedbackSpeechLikeAndNoiseNotProbed();
+        testFeedbackRecoveryNeverExceedsNewCap();
+        testFeedbackStopPersistent();
+        testFeedbackStopRepeatedAndWindow();
+        testFeedbackStopGainZero();
+        testFeedbackExtremeStaysUnderCeiling();
+        testFeedbackLoopAllocatesNothing();
         System.out.println("AudioProcessor tests passed");
     }
 
@@ -1622,5 +1639,504 @@ public final class AudioProcessorTest {
 
     private static void require(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
+    }
+
+    // ---- Backlog #13 step 3: feedback detection ("confirm before permanent", v0.2) ----
+
+    private static final int BLOCK = 240;
+
+    /** External (open-loop) test signal in [-1, 1] at sample n. */
+    private interface Source {
+        double at(long n);
+    }
+
+    private static final Source SILENT = n -> 0;
+
+    /**
+     * Closed acoustic loop: mic = external + g * bandpass3k(left output delayed by
+     * {@code delay} samples) + mic noise (-70 dBFS). g is chosen so the small-signal loop
+     * gain at 3 kHz exceeds 1 by {@code excessDb} at the snapshot gain (flat EQ, -3 dB
+     * stereo trim). Allocation-free per block. {@code pathOn} lets a test remove the
+     * acoustic path (earphone moved away from the mic).
+     */
+    private static final class FeedbackLoop {
+        final AudioProcessor processor = new AudioProcessor(RATE, true);
+        AudioProcessor.Controls controls;
+        final float[] ring;
+        final double g;
+        final java.util.Random noise = new java.util.Random(7);
+        final double b0, b2, a1, a2;
+        double x1, x2, y1, y2;
+        final short[] mic = new short[BLOCK];
+        final short[] out = new short[BLOCK * 2];
+        int pos;
+        long n;
+        int maxAbs;
+        boolean pathOn = true;
+
+        FeedbackLoop(AudioProcessor.Controls controls, int delay, double excessDb) {
+            this.controls = controls;
+            ring = new float[delay];
+            double w = 2 * Math.PI * 3000 / RATE;
+            double alpha = Math.sin(w) / (2 * 5.0);
+            double a0 = 1 + alpha;
+            b0 = alpha / a0;
+            b2 = -alpha / a0;
+            a1 = -2 * Math.cos(w) / a0;
+            a2 = (1 - alpha) / a0;
+            double cap = controls.conservative ? 12 : 18;
+            double processorGain = Math.pow(10, Math.max(0, Math.min(cap, controls.gainDb)) / 20.0);
+            g = Math.pow(10, excessDb / 20.0) / (processorGain * TRIM);
+        }
+
+        void block(Source source) {
+            for (int i = 0; i < BLOCK; i++) {
+                double fed = ring[(pos + i) % ring.length];
+                double y = b0 * fed + b2 * x2 - a1 * y1 - a2 * y2;
+                x2 = x1;
+                x1 = fed;
+                y2 = y1;
+                y1 = y;
+                double v = source.at(n + i) + (pathOn ? g * y : 0) + noise.nextGaussian() * 3e-4;
+                mic[i] = (short) Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+            }
+            processor.processStereo(mic, BLOCK, controls, out);
+            for (int i = 0; i < BLOCK; i++) {
+                ring[(pos + i) % ring.length] = out[2 * i] / 32768f;
+                maxAbs = Math.max(maxAbs, Math.max(Math.abs((int) out[2 * i]), Math.abs((int) out[2 * i + 1])));
+            }
+            pos = (pos + BLOCK) % ring.length;
+            n += BLOCK;
+        }
+
+        /** Runs until {@code seconds} of audio have passed or a stop was requested. */
+        void run(Source source, double seconds) {
+            long end = n + Math.round(seconds * RATE);
+            while (n < end && !processor.feedbackStopRequested()) block(source);
+        }
+
+        /** Runs until the event count changes, a stop is requested or the time is up. */
+        boolean runUntilEvent(Source source, double seconds) {
+            int events = processor.feedbackEventCount();
+            long end = n + Math.round(seconds * RATE);
+            while (n < end && !processor.feedbackStopRequested()) {
+                block(source);
+                if (processor.feedbackEventCount() != events) return true;
+            }
+            return false;
+        }
+    }
+
+    private static Source tone(double frequency, double amplitude) {
+        return n -> amplitude * Math.sin(2 * Math.PI * frequency * n / RATE);
+    }
+
+    private static final AudioProcessor.Controls GAIN12 = new AudioProcessor.Controls(0, 0, 0, 12, false, false, 0);
+    private static final AudioProcessor.Controls GAIN18 = new AudioProcessor.Controls(0, 0, 0, 18, false, false, 0);
+
+    private static void requireNoFeedbackChange(AudioProcessor p, String label) {
+        require(p.feedbackEventCount() == 0, label + ": must not count a confirmed event");
+        require(p.feedbackGainCapDb() == -1, label + ": must not reduce the gain");
+        require(!p.feedbackStopRequested(), label + ": must not stop");
+    }
+
+    private static void testFeedbackConstants() {
+        require(AudioProcessor.DUCK_DB == -12f, "duck must be -12 dB");
+        require(Math.abs(AudioProcessor.DUCK_GAIN - 0.25119f) < 1e-4f, "duck gain must be 10^(-12/20)");
+        require(AudioProcessor.DUCK_REPROBE_DB <= AudioProcessor.DUCK_DB, "re-probe may only be deeper");
+        require(AudioProcessor.DUCK_RAMP_SECONDS == 0.002f, "duck ramp must be 2 ms");
+        require(AudioProcessor.CONFIRMED_HOLD_SECONDS == 0.100f, "D-3: hold 100 ms");
+        require(AudioProcessor.SMOOTH_RISE_SECONDS == 0.050f, "D-3: recovery tau 50 ms");
+        require(AudioProcessor.FEEDBACK_GAIN_STEP_DB == 6, "permanent step must be 6 dB");
+        require(AudioProcessor.CONFIRM_DROP_DB == 6f, "confirmation drop must be 6 dB");
+        require(AudioProcessor.PROBE_WINDOW_SECONDS >= 0.25f, "probe window must cover Bluetooth loops");
+        require(AudioProcessor.STOP_PERSISTENT_SECONDS + AudioProcessor.LOOP_ALLOWANCE_SECONDS >= 0.75f,
+                "S-a must add the loop allowance to 0.5 s");
+        require(AudioProcessor.STOP_REPEAT_WINDOW_SECONDS == 60f, "S-b window must be 60 s");
+        require(AudioProcessor.FeedbackDetector.INPUT_GATE_DB <= -60f, "B-1: input gate about -60 dBFS");
+        require(AudioProcessor.FEEDBACK_STOP_REASON.equals(
+                "持續偵測到疑似嘯叫，已自動停止收音。請確認耳機戴好，再重新開始。"), "D-4 stop text verbatim");
+        require(!AudioProcessor.FEEDBACK_STOP_REASON.startsWith(StopMessagesPrefix.STOPPED), "no 已停止。 prefix");
+    }
+
+    /** Local copy of the StopMessages prefix (StopMessages is not on this javac list). */
+    private static final class StopMessagesPrefix {
+        static final String STOPPED = "已停止。";
+    }
+
+    private static void testFeedbackDisabledByDefaultConstructor() {
+        AudioProcessor p = new AudioProcessor(RATE);
+        short[] in = sine(3100, 0.1, RATE * 2);
+        short[] out = new short[in.length * 2];
+        p.processStereo(in, in.length, GAIN12, out);
+        require(p.feedbackProbeCount() == 0 && p.duckGain() == 1f,
+                "the 1-arg constructor must keep feedback detection off");
+        requireNoFeedbackChange(p, "detection off");
+    }
+
+    /** Wired-like loop (10 ms), +4 dB excess at +12 dB: one confirmation, 12 -> 6 dB, then quiet. */
+    private static void testFeedbackClosedLoopConfirmsAndReducesOnce() {
+        FeedbackLoop loop = new FeedbackLoop(GAIN12, 480, 4);
+        require(loop.runUntilEvent(SILENT, 5), "growing feedback must be confirmed");
+        AudioProcessor p = loop.processor;
+        require(p.feedbackEventCount() == 1 && p.feedbackGainCapDb() == 6, "first event must cap 12 -> 6 dB");
+        long confirmedAt = loop.n;
+        require(p.smoothedGain() <= (float) Math.pow(10, 6 / 20.0) * 1.0001f, "gain must be capped at once");
+        loop.run(SILENT, 10);
+        require(p.feedbackEventCount() == 1 && !p.feedbackStopRequested(),
+                "after -6 dB the loop gain is below 1: no further event, no stop");
+        int late = 0;
+        for (int i = 0; i < 50; i++) {
+            loop.block(SILENT);
+            for (int k = 0; k < BLOCK; k++) late = Math.max(late, Math.abs((int) loop.out[2 * k]));
+        }
+        require(late < 200, "feedback must have died out after the reduction (peak " + late + ")");
+        require(p.duckGain() == 1f, "duck must have recovered to exactly 1");
+        require(loop.maxAbs <= 8192, "hard ceiling exceeded");
+        System.out.println("  feedback wired: confirmed at " + (confirmedAt * 1000 / RATE) + " ms, probes "
+                + p.feedbackProbeCount());
+    }
+
+    /** Bluetooth-like loops (200 / 250 ms): confirmation arrives within the probe window. */
+    private static void testFeedbackClosedLoopBluetoothDelayConfirmsWithinWindow() {
+        for (int delay : new int[] {9600, 12000}) {
+            FeedbackLoop loop = new FeedbackLoop(GAIN12, delay, 4);
+            AudioProcessor p = loop.processor;
+            long probeAt = -1;
+            while (loop.n < 10L * RATE && p.feedbackEventCount() == 0) {
+                loop.block(SILENT);
+                if (probeAt < 0 && p.feedbackProbeCount() > 0) probeAt = p.feedbackLastProbeSample();
+            }
+            require(p.feedbackEventCount() >= 1, "Bluetooth loop " + delay + " must be confirmed");
+            require(p.feedbackExternalCount() == 0, "Bluetooth loop must not be judged external first");
+            double waited = (p.processedSamples() - probeAt) / (double) RATE;
+            require(waited <= AudioProcessor.PROBE_WINDOW_SECONDS + 0.006,
+                    "confirmation must come within the probe window (" + waited + " s)");
+            // Not asserted: waited >= one loop delay. In long loops adjacent modes (4-5 Hz
+            // apart) beat, and a beat null can meet the drop test earlier (documented
+            // limitation, proposal v0.2 section 1.6).
+            System.out.println("  feedback loop " + (delay * 1000 / RATE) + " ms: confirmed "
+                    + Math.round(waited * 1000) + " ms after the probe started");
+        }
+    }
+
+    /** Duck: within 2 ms after the detection sample at -12 dB, monotone, always in [floor, 1]. */
+    private static void testFeedbackDuckTimingAndRange() {
+        AudioProcessor p = new AudioProcessor(RATE, true);
+        short[] mono1 = new short[1];
+        short[] frame = new short[2];
+        Source s = tone(3100, 0.1);
+        float prev = 1f;
+        long probeAt = -1;
+        int rampSamples = Math.round(AudioProcessor.DUCK_RAMP_SECONDS * RATE);
+        for (int i = 0; i < RATE; i++) {
+            stepStereo(p, (short) Math.round(32767 * s.at(i)), GAIN12, mono1, frame);
+            float d = p.duckGain();
+            require(d <= 1f && d >= AudioProcessor.DUCK_GAIN - 1e-6f, "duck out of [-12 dB, 1] at " + i);
+            if (probeAt < 0 && p.feedbackProbeCount() > 0) {
+                probeAt = p.feedbackLastProbeSample();
+                require(probeAt == p.processedSamples(), "duck must start on the detection sample");
+            }
+            if (probeAt >= 0 && p.feedbackState() == AudioProcessor.FEEDBACK_PROBE) {
+                require(d <= prev, "duck must not rise while probing (sample " + i + ")");
+                long since = p.processedSamples() - probeAt;
+                if (since >= rampSamples - 1) {
+                    require(Math.abs(d - AudioProcessor.DUCK_GAIN) < 1e-5f,
+                            "duck must be at -12 dB within 2 ms (" + since + " samples: " + d + ")");
+                }
+            }
+            prev = d;
+        }
+        require(probeAt > 0 && probeAt < RATE / 20, "a loud steady tone must be probed within 50 ms");
+        require(rampSamples == 96, "2 ms = 96 samples at 48 kHz");
+    }
+
+    /** Continuous external 3.1 kHz tone (5 s): probes (incl. deeper re-probes), never counts. */
+    private static void testFeedbackExternalSteadyToneOnlyDucks() {
+        FeedbackLoop loop = new FeedbackLoop(GAIN12, 480, -100);
+        AudioProcessor p = loop.processor;
+        float minDuck = 1f;
+        Source s = tone(3100, 0.1);
+        while (loop.n < 5L * RATE) {
+            loop.block(s);
+            minDuck = Math.min(minDuck, p.duckGain());
+            require(p.smoothedGain() == (float) Math.pow(10, 12f / 20), "external tone must not change the gain");
+        }
+        require(p.feedbackProbeCount() >= 2 && p.feedbackExternalCount() == p.feedbackProbeCount(),
+                "every probe of an external tone must end as external");
+        require(minDuck >= AudioProcessor.DUCK_REPROBE_GAIN - 1e-6f, "duck never below the re-probe floor");
+        requireNoFeedbackChange(p, "steady external tone");
+    }
+
+    /** Smoke alarm temporal-3 (0.5 s on / 0.5 s off x3, 1.5 s off), 3.1 kHz, 13 s. */
+    private static void testFeedbackTemporal3AlarmOnlyDucks() {
+        FeedbackLoop loop = new FeedbackLoop(GAIN12, 480, -100);
+        loop.run(n -> {
+            double t = n / (double) RATE;
+            double cycle = t % 4.0;
+            return cycle < 3.0 && cycle % 1.0 < 0.5 ? 0.1 * Math.sin(2 * Math.PI * 3100 * t) : 0;
+        }, 13);
+        AudioProcessor p = loop.processor;
+        require(p.feedbackProbeCount() >= 9, "each beep is probed (" + p.feedbackProbeCount() + ")");
+        require(p.feedbackExternalCount() == p.feedbackProbeCount(), "every beep must be judged external");
+        requireNoFeedbackChange(p, "temporal-3 alarm");
+    }
+
+    /** CO alarm temporal-4 (4 x 100 ms beeps, 5 s pause): beeps end inside the probe window. */
+    private static void testFeedbackTemporal4AlarmOnlyDucks() {
+        FeedbackLoop loop = new FeedbackLoop(GAIN12, 480, -100);
+        loop.run(n -> {
+            double t = n / (double) RATE;
+            double cycle = t % 5.8;
+            return cycle < 0.8 && cycle % 0.2 < 0.1 ? 0.1 * Math.sin(2 * Math.PI * 3100 * t) : 0;
+        }, 20);
+        AudioProcessor p = loop.processor;
+        require(p.feedbackProbeCount() >= 4, "beeps are probed (" + p.feedbackProbeCount() + ")");
+        requireNoFeedbackChange(p, "temporal-4 alarm (a tone that vanishes is not a drop)");
+    }
+
+    /** Whistle: 2 kHz, 5 Hz vibrato +-2 %, 1.5 s, gap, 1.2 s, abrupt ends. */
+    private static void testFeedbackWhistleOnlyDucks() {
+        FeedbackLoop loop = new FeedbackLoop(GAIN12, 480, -100);
+        loop.run(n -> {
+            double t = n / (double) RATE;
+            if ((t > 1.5 && t < 2.0) || t > 3.2) return 0;
+            double phase = 2 * Math.PI * 2000 * t - 0.02 * 2000 / 5 * Math.cos(2 * Math.PI * 5 * t);
+            return 0.05 * Math.sin(phase);
+        }, 4);
+        AudioProcessor p = loop.processor;
+        require(p.feedbackProbeCount() >= 2, "a whistle is probed (known: indistinguishable for 20 ms)");
+        requireNoFeedbackChange(p, "whistle");
+    }
+
+    /** 520 Hz square wave (low-frequency alarm): odd harmonics within +-12 bins fail PNPR. */
+    private static void testFeedbackSquareWave520HzNotProbed() {
+        FeedbackLoop loop = new FeedbackLoop(GAIN12, 480, -100);
+        loop.run(n -> ((long) (n * 520 * 2 / (double) RATE)) % 2 == 0 ? 0.1 : -0.1, 5);
+        require(loop.processor.feedbackProbeCount() == 0, "520 Hz square wave must not be probed");
+        requireNoFeedbackChange(loop.processor, "520 Hz square");
+    }
+
+    /** Speech-like harmonic complexes and white noise: never probed. */
+    private static void testFeedbackSpeechLikeAndNoiseNotProbed() {
+        // Formant-shaped harmonic series with vibrato, gliding f0 and 4 Hz syllables.
+        double[] f0s = {100, 150, 220, 300};
+        for (double base : f0s) {
+            for (boolean glide : new boolean[] {false, true}) {
+                FeedbackLoop loop = new FeedbackLoop(GAIN12, 480, -100);
+                final double f0 = base;
+                final boolean gliding = glide;
+                double[] phase = new double[40];
+                loop.run(n -> {
+                    double t = n / (double) RATE;
+                    double f = f0 * (1 + 0.03 * Math.sin(2 * Math.PI * 5 * t)) * (gliding ? 1 + 0.3 * Math.sin(2 * Math.PI * 0.5 * t) : 1);
+                    double syllable = gliding ? 0.5 * (1 - Math.cos(2 * Math.PI * 4 * t)) : 1;
+                    double v = 0;
+                    for (int h = 1; h <= phase.length; h++) {
+                        double fh = f * h;
+                        if (fh > 8000) break;
+                        phase[h - 1] += 2 * Math.PI * fh / RATE;
+                        double a = formant(fh, 500, 100) + 0.5 * formant(fh, 1500, 150) + 0.3 * formant(fh, 2500, 200);
+                        v += a * Math.sin(phase[h - 1]);
+                    }
+                    return 0.03 * syllable * v;
+                }, 3);
+                require(loop.processor.feedbackProbeCount() == 0,
+                        "speech-like f0 " + f0 + (glide ? " gliding" : " sustained") + " must not be probed");
+                requireNoFeedbackChange(loop.processor, "speech-like");
+            }
+        }
+        // High voice: f0 800 Hz, 2nd harmonic -6 dB.
+        FeedbackLoop high = new FeedbackLoop(GAIN12, 480, -100);
+        high.run(n -> 0.05 * Math.sin(2 * Math.PI * 800 * n / RATE) + 0.025 * Math.sin(2 * Math.PI * 1600 * n / RATE), 3);
+        require(high.processor.feedbackProbeCount() == 0, "high voice (800 Hz + 2nd harmonic) must not be probed");
+        // White noise at -20 dBFS for 30 s.
+        java.util.Random random = new java.util.Random(20261223L);
+        FeedbackLoop noisy = new FeedbackLoop(GAIN12, 480, -100);
+        noisy.run(n -> random.nextGaussian() * 0.1, 30);
+        require(noisy.processor.feedbackProbeCount() == 0, "white noise must not be probed");
+        requireNoFeedbackChange(noisy.processor, "white noise");
+    }
+
+    private static double formant(double f, double centre, double bandwidth) {
+        double x = (f - centre) / bandwidth;
+        return 1 / (1 + x * x);
+    }
+
+    /**
+     * After a confirmation the applied gain and the recovering duck never exceed the new
+     * cap while the snapshot still asks for the old gain; a snapshot at the cap releases
+     * it and a later user increase rises smoothly (tau 50 ms).
+     */
+    private static void testFeedbackRecoveryNeverExceedsNewCap() {
+        FeedbackLoop loop = new FeedbackLoop(GAIN12, 480, 4);
+        require(loop.runUntilEvent(SILENT, 5), "feedback must be confirmed");
+        AudioProcessor p = loop.processor;
+        float cap = (float) Math.pow(10, p.feedbackGainCapDb() / 20.0);
+        for (int i = 0; i < 2000; i++) {
+            loop.block(SILENT);
+            require(p.smoothedGain() <= cap * 1.0001f, "gain above the new cap while recovering");
+            require(p.duckGain() <= 1f, "duck above 1");
+        }
+        require(p.duckGain() == 1f, "duck must be back at 1");
+        // UI adopts the new value (6 dB): cap released, gain stays 6 dB.
+        loop.controls = new AudioProcessor.Controls(0, 0, 0, p.feedbackGainCapDb(), false, false, 0);
+        loop.pathOn = false;
+        loop.block(SILENT);
+        require(Math.abs(p.smoothedGain() - cap) < 1e-4f, "adopted cap keeps the gain");
+        // User raises to 9 dB afterwards: allowed, smooth (no jump).
+        loop.controls = new AudioProcessor.Controls(0, 0, 0, 9, false, false, 0);
+        float before = p.smoothedGain();
+        loop.block(SILENT);
+        float after = p.smoothedGain();
+        require(after > before && after < before * 1.1f, "user increase after adoption must be smooth");
+    }
+
+    /** S-a: feedback still detected 0.5 s + loop allowance after a confirmation (Bluetooth loop). */
+    private static void testFeedbackStopPersistent() {
+        FeedbackLoop loop = new FeedbackLoop(GAIN18, 9600, 30);
+        AudioProcessor p = loop.processor;
+        long lastConfirm = -1;
+        int events = 0;
+        while (loop.n < 10L * RATE && !p.feedbackStopRequested()) {
+            loop.block(SILENT);
+            if (p.feedbackEventCount() != events) {
+                events = p.feedbackEventCount();
+                lastConfirm = p.processedSamples();
+            }
+        }
+        require(p.feedbackStopRequested() && p.feedbackStopCause() == AudioProcessor.STOP_PERSISTENT,
+                "persistent feedback must stop with S-a (cause " + p.feedbackStopCause() + ")");
+        require(events >= 1, "S-a only after a confirmation");
+        double after = (p.processedSamples() - lastConfirm) / (double) RATE;
+        require(after >= AudioProcessor.STOP_PERSISTENT_SECONDS + AudioProcessor.LOOP_ALLOWANCE_SECONDS - 0.006,
+                "S-a must not fire before 0.5 s + loop allowance (" + after + " s)");
+        requireFadesToSilence(loop);
+    }
+
+    /** After a stop request the output ramps to silence (the engine stops before writing). */
+    private static void requireFadesToSilence(FeedbackLoop loop) {
+        loop.block(SILENT);
+        loop.block(SILENT);
+        for (short s : loop.out) require(s == 0, "output must be silent after a stop request");
+        require(loop.processor.duckGain() == 0f, "duck must be 0 after a stop request");
+    }
+
+    /**
+     * S-b: three short confirmed episodes 2 s apart stop on the third; spaced 31 s apart
+     * (first and third 62 s apart) they do not, and the fourth at 0 dB stops with S-c.
+     */
+    private static void testFeedbackStopRepeatedAndWindow() {
+        FeedbackLoop close = new FeedbackLoop(GAIN18, 480, 24);
+        for (int episode = 0; episode < 3; episode++) {
+            close.pathOn = true;
+            boolean event = close.runUntilEvent(SILENT, 5);
+            close.pathOn = false;
+            if (episode < 2) {
+                require(event, "episode " + episode + " must be confirmed");
+                close.run(SILENT, 2);
+            }
+        }
+        AudioProcessor p = close.processor;
+        require(p.feedbackStopRequested() && p.feedbackStopCause() == AudioProcessor.STOP_REPEATED,
+                "third confirmation within 60 s must stop with S-b (cause " + p.feedbackStopCause() + ")");
+        require(p.feedbackEventCount() == 2, "the stopping confirmation is not counted as an event");
+        require(p.feedbackGainCapDb() == 6, "18 -> 12 -> 6 before the stop");
+        requireFadesToSilence(close);
+
+        FeedbackLoop spaced = new FeedbackLoop(GAIN18, 480, 24);
+        AudioProcessor q = spaced.processor;
+        int[] expectedCaps = {12, 6, 0};
+        for (int episode = 0; episode < 3; episode++) {
+            spaced.pathOn = true;
+            require(spaced.runUntilEvent(SILENT, 5), "spaced episode " + episode + " must be confirmed");
+            spaced.pathOn = false;
+            require(!q.feedbackStopRequested(), "first and third 62 s apart must not stop (episode " + episode + ")");
+            require(q.feedbackGainCapDb() == expectedCaps[episode], "cap after episode " + episode);
+            spaced.run(SILENT, 31);
+        }
+        spaced.pathOn = true;
+        spaced.run(SILENT, 5);
+        require(q.feedbackStopRequested() && q.feedbackStopCause() == AudioProcessor.STOP_GAIN_ZERO,
+                "confirmation at 0 dB must stop with S-c (cause " + q.feedbackStopCause() + ")");
+        require(q.feedbackEventCount() == 3, "three counted events before S-c");
+        require(spaced.maxAbs <= 8192 && close.maxAbs <= 8192, "hard ceiling exceeded");
+    }
+
+    /** S-c: confirmed feedback with the makeup gain already at 0 dB stops at once. */
+    private static void testFeedbackStopGainZero() {
+        FeedbackLoop loop = new FeedbackLoop(new AudioProcessor.Controls(0, 0, 0, 0, false, false, 0), 480, 6);
+        loop.run(SILENT, 5);
+        AudioProcessor p = loop.processor;
+        require(p.feedbackStopRequested() && p.feedbackStopCause() == AudioProcessor.STOP_GAIN_ZERO,
+                "confirmation at 0 dB must stop with S-c (cause " + p.feedbackStopCause() + ")");
+        require(p.feedbackEventCount() == 0 && p.feedbackGainCapDb() == -1, "S-c does not count or cap");
+        requireFadesToSilence(loop);
+        // Not before a confirmation: the same tone injected externally never stops.
+        FeedbackLoop external = new FeedbackLoop(new AudioProcessor.Controls(0, 0, 0, 0, false, false, 0), 480, -100);
+        external.run(tone(3000, 0.3), 5);
+        requireNoFeedbackChange(external.processor, "external tone at 0 dB");
+    }
+
+    /** Red line: extreme gain/EQ, saturated loops, full-scale inputs: every sample <= 8192. */
+    private static void testFeedbackExtremeStaysUnderCeiling() {
+        AudioProcessor.Controls max = new AudioProcessor.Controls(12, 12, 12, 18, false, false, 0);
+        java.util.Random random = new java.util.Random(99);
+        for (double excess : new double[] {6, 24, 60}) {
+            for (int delay : new int[] {240, 9600}) {
+                FeedbackLoop loop = new FeedbackLoop(max, delay, excess);
+                loop.run(n -> (n / RATE) % 3 == 1 ? (random.nextBoolean() ? 1.0 : -1.0)
+                        : (n / RATE) % 3 == 2 ? Math.sin(2 * Math.PI * 3000 * n / RATE) : 0, 6);
+                require(loop.maxAbs <= 8192, "hard ceiling exceeded (excess " + excess + ", delay " + delay + ")");
+            }
+        }
+        // Mono reference path with detection on, full-scale square and tone.
+        AudioProcessor p = new AudioProcessor(RATE, true);
+        short[] buf = new short[RATE * 3];
+        for (int i = 0; i < buf.length; i++) {
+            buf[i] = i < RATE ? (i % 2 == 0 ? Short.MAX_VALUE : Short.MIN_VALUE)
+                    : (short) Math.round(32767 * Math.sin(2 * Math.PI * 3000 * i / RATE));
+        }
+        p.process(buf, buf.length, max);
+        for (short s : buf) require(Math.abs((int) s) <= 8192, "mono path with detection exceeded the ceiling");
+        require(p.duckGain() <= 1f, "duck above 1");
+    }
+
+    /** Zero allocation in the audio loop (detector, duck, confirmation and stop paths included). */
+    private static void testFeedbackLoopAllocatesNothing() {
+        java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (!(bean instanceof com.sun.management.ThreadMXBean)) {
+            System.out.println("  feedback zero-allocation: NOT VERIFIED (no com.sun.management.ThreadMXBean)");
+            return;
+        }
+        com.sun.management.ThreadMXBean hotspot = (com.sun.management.ThreadMXBean) bean;
+        if (!hotspot.isThreadAllocatedMemorySupported()) {
+            System.out.println("  feedback zero-allocation: NOT VERIFIED (allocation counting unsupported)");
+            return;
+        }
+        hotspot.setThreadAllocatedMemoryEnabled(true);
+        // Warm up the JIT on a separate loop, then measure a fresh loop that probes an
+        // external tone, confirms feedback, caps the gain and finally requests a stop.
+        FeedbackLoop warm = new FeedbackLoop(GAIN18, 480, 24);
+        warm.run(tone(3100, 0.1), 3);
+        FeedbackLoop loop = new FeedbackLoop(GAIN18, 480, 24);
+        Source external = tone(3100, 0.1);
+        long[] marks = new long[2];
+        marks[0] = hotspot.getCurrentThreadAllocatedBytes();
+        marks[1] = hotspot.getCurrentThreadAllocatedBytes();
+        long overhead = marks[1] - marks[0];
+        loop.pathOn = false;
+        for (int i = 0; i < 400; i++) loop.block(external);
+        loop.pathOn = true;
+        for (int i = 0; i < 4000 && !loop.processor.feedbackStopRequested(); i++) loop.block(SILENT);
+        marks[1] = hotspot.getCurrentThreadAllocatedBytes();
+        long allocated = marks[1] - marks[0] - overhead;
+        require(loop.processor.feedbackProbeCount() >= 2 && loop.processor.feedbackEventCount() >= 1,
+                "measured run must include probes and a confirmation");
+        require(allocated == 0, "audio loop allocated " + allocated + " bytes");
+        System.out.println("  feedback zero-allocation: verified (0 bytes over "
+                + loop.n + " samples, probes " + loop.processor.feedbackProbeCount()
+                + ", events " + loop.processor.feedbackEventCount()
+                + ", stop " + loop.processor.feedbackStopRequested() + ")");
     }
 }
