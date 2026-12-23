@@ -44,6 +44,12 @@ jobs:
           javac -encoding UTF-8 -d build/test-classes-stop app/src/main/java/com/clearear/StopMessages.java app/src/main/java/com/clearear/NoiseSuppressorController.java app/src/main/java/com/clearear/AudioCleanup.java tests/com/clearear/StopMessagesTest.java
           java -cp build/test-classes-stop com.clearear.StopMessagesTest
 
+      - name: 輸出緩衝調整測試（OutputBufferTuner）
+        run: |
+          mkdir -p build/test-classes-buffer
+          javac -encoding UTF-8 -d build/test-classes-buffer app/src/main/java/com/clearear/OutputBufferTuner.java tests/com/clearear/OutputBufferTunerTest.java
+          java -cp build/test-classes-buffer com.clearear.OutputBufferTunerTest
+
   build-release:
     name: assembleRelease（R8）
     runs-on: ubuntu-latest

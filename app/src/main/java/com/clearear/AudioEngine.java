@@ -39,6 +39,16 @@ final class AudioEngine {
     private static final int OUT_FRAME_BYTES = 2 * OUT_CHANNELS;
     /** Output buffer floor in frames: 480 frames = 10 ms at 48 kHz (same as the former mono floor). */
     private static final int OUT_BUFFER_FRAMES = FRAMES * 2;
+    /**
+     * Output buffer tuning (low-latency plan A). Runs only in the silence-only warm-up after
+     * both routes are confirmed and before routeVerified / the processor exist: ignore the
+     * first settle period, then observe underruns per window, bounded by a total budget.
+     */
+    private static final long TUNE_SETTLE_MS = 100;
+    private static final long TUNE_WINDOW_MS = 100;
+    private static final long TUNE_BUDGET_MS = 1000;
+    /** Main-loop underrun window, counted in input frames: 24000 frames = 0.5 s. */
+    private static final int MAIN_WINDOW_FRAMES = RATE / 2;
     private final AudioManager manager;
     private final Listener listener;
     private final boolean debugBuild;
@@ -168,11 +178,29 @@ final class AudioEngine {
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
                     .setBufferSizeInBytes(trackBytes)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .setTransferMode(AudioTrack.MODE_STREAM).build();
             if (track.getState() != AudioTrack.STATE_INITIALIZED || !track.setPreferredDevice(output)) {
                 throw new IllegalStateException("無法將音訊指定到耳機。");
             }
             track.addOnRoutingChangedListener(routingListener, main);
+            // Low latency is a request, not a guarantee: carry on normally if refused.
+            int performanceMode = track.getPerformanceMode();
+            int capacityFrames = track.getBufferCapacityInFrames();
+            int initialFrames = Math.min(track.getBufferSizeInFrames(), capacityFrames);
+            if (initialFrames <= 0) initialFrames = trackFrames;
+            OutputBufferTuner tuner = new OutputBufferTuner(initialFrames, FRAMES,
+                    OutputBufferTuner.parseFrames(
+                            manager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)));
+            android.util.Log.i(TAG, "AudioTrack performanceMode requested=LOW_LATENCY granted="
+                    + performanceModeName(performanceMode)
+                    + (performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+                            ? "" : " (not granted; continuing on the normal path)")
+                    + " bufferFrames=" + initialFrames
+                    + " capacityFrames=" + capacityFrames
+                    + " requestedFrames=" + trackFrames
+                    + " floorFrames=" + tuner.floorFrames()
+                    + " stepFrames=" + tuner.stepFrames());
             // Stereo silence: whole frames only (even length), never microphone audio.
             short[] silence = new short[trackFrames * OUT_CHANNELS];
             synchronized (trackLock) {
@@ -188,17 +216,28 @@ final class AudioEngine {
                 if (!running) return;
                 track.play();
             }
+            short[] samples = new short[FRAMES];
             // Prime with silence only; microphone audio must wait for confirmed routes.
+            // While waiting, microphone input is read and discarded (never written) and the
+            // same number of frames of the all-zero buffer keeps the output fed.
             long deadline = android.os.SystemClock.elapsedRealtime() + 2000;
             while (running && (!correctRoute() || !correctMic())
                     && android.os.SystemClock.elapsedRealtime() < deadline) {
-                Thread.sleep(10);
+                if (!pumpSilence(samples, silence)) Thread.sleep(2);
             }
             if (!running) return;
             if (!correctRoute()) throw new IllegalStateException("無法確認耳機音訊路由。");
             if (!correctMic()) {
                 throw new IllegalStateException("無法確認手機麥克風路由。");
             }
+            // Still silence only (routeVerified unset, no processor yet): shrink the output
+            // buffer while watching underruns. Every size change happens under trackLock on
+            // this thread, i.e. never concurrently with a write, stop() or release.
+            if (!tuneOutputBuffer(tuner, samples, silence)) return;
+            android.util.Log.i(TAG, "Output buffer after warm-up: bufferFrames="
+                    + tuner.currentFrames() + " (initial " + initialFrames + ")"
+                    + " underruns=" + track.getUnderrunCount()
+                    + " performanceMode=" + performanceModeName(track.getPerformanceMode()));
             routeVerified = true;
             if (!correctRoute() || !correctMic()) throw new IllegalStateException("音訊路由已變更。");
             main.post(listener::onStarted);
@@ -209,8 +248,13 @@ final class AudioEngine {
             // processor). Any future path that re-confirms routes within the same run
             // must call startFadeIn() again before writing processed audio.
             processor.startFadeIn();
-            short[] samples = new short[FRAMES];
             short[] stereo = new short[FRAMES * OUT_CHANNELS];
+            int lastUnderruns;
+            synchronized (trackLock) {
+                if (!running) return;
+                lastUnderruns = track.getUnderrunCount();
+            }
+            int framesSinceCheck = 0;
             while (running) {
                 int count = recorder.read(samples, 0, samples.length, AudioRecord.READ_NON_BLOCKING);
                 if (!running) break;
@@ -237,6 +281,29 @@ final class AudioEngine {
                     }
                     offset += written;
                     if (written == 0) Thread.sleep(2);
+                }
+                // Safety net for a too-aggressive warm-up result: grow (never shrink) the
+                // buffer one step after persistent underruns, capped at the initial size.
+                // A size change only adds latency; it never changes sample values.
+                framesSinceCheck += count;
+                if (framesSinceCheck >= MAIN_WINDOW_FRAMES) {
+                    framesSinceCheck = 0;
+                    int grownTo = OutputBufferTuner.NO_CHANGE;
+                    synchronized (trackLock) {
+                        if (!running) break;
+                        int underruns = track.getUnderrunCount();
+                        int target = tuner.onMainWindow(underruns - lastUnderruns);
+                        lastUnderruns = underruns;
+                        if (target != OutputBufferTuner.NO_CHANGE) {
+                            tuner.onApplied(track.setBufferSizeInFrames(target));
+                            grownTo = tuner.currentFrames();
+                        }
+                    }
+                    // Bounded: only on a successful grow, i.e. a few times per run at most.
+                    if (grownTo != OutputBufferTuner.NO_CHANGE) {
+                        android.util.Log.i(TAG, "Persistent underruns; output bufferFrames now "
+                                + grownTo + " (underruns=" + lastUnderruns + ")");
+                    }
                 }
             }
         } catch (NoiseSuppressorController.SetupException e) {
@@ -269,6 +336,81 @@ final class AudioEngine {
                             () -> releaseInputs(cleanup),
                             () -> releaseOutput(cleanup)),
                     () -> postStopped(runFailure, cleanup, setupFailure));
+        }
+    }
+
+    /**
+     * Audio thread only, warm-up only (before routeVerified). Reads and discards available
+     * microphone input, then writes the same number of frames from the all-zero
+     * {@code silence} buffer, dropping whatever does not fit. Microphone samples are never
+     * written. Dropping keeps both the input backlog and the output fill bounded, so the
+     * warm-up leaves no stale latency behind. Returns whether input was available.
+     */
+    private boolean pumpSilence(short[] discard, short[] silence) {
+        int count = recorder.read(discard, 0, discard.length, AudioRecord.READ_NON_BLOCKING);
+        if (count < 0) throw new IllegalStateException("麥克風讀取失敗：" + count);
+        if (count == 0) return false;
+        int written;
+        synchronized (trackLock) {
+            if (!running) return true;
+            written = track.write(silence, 0, count * OUT_CHANNELS, AudioTrack.WRITE_NON_BLOCKING);
+        }
+        if (written < 0) throw new IllegalStateException("無法準備音訊播放。");
+        // A partial frame would swap L/R for everything written afterwards.
+        if (written % OUT_CHANNELS != 0) throw new IllegalStateException("音訊播放失敗：聲道未對齊。");
+        return true;
+    }
+
+    /**
+     * Audio thread only, after both routes were confirmed and before routeVerified: the
+     * output still carries silence only. Runs the warm-up buffer search for at most
+     * {@link #TUNE_BUDGET_MS}; a route loss aborts startup exactly like the re-check that
+     * follows. Returns false if the engine was stopped meanwhile.
+     */
+    private boolean tuneOutputBuffer(OutputBufferTuner tuner, short[] discard, short[] silence)
+            throws InterruptedException {
+        long start = android.os.SystemClock.elapsedRealtime();
+        long budgetEnd = start + TUNE_BUDGET_MS;
+        long windowEnd = start + TUNE_SETTLE_MS;
+        boolean settled = false;
+        int windowStartUnderruns = 0;
+        while (running && !tuner.isWarmupDone()) {
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (now >= budgetEnd) break;
+            if (!correctRoute() || !correctMic()) throw new IllegalStateException("音訊路由已變更。");
+            if (now >= windowEnd) {
+                synchronized (trackLock) {
+                    if (!running) return false;
+                    if (settled) {
+                        int target = tuner.onWarmupWindow(
+                                track.getUnderrunCount() - windowStartUnderruns);
+                        if (target != OutputBufferTuner.NO_CHANGE) {
+                            tuner.onApplied(track.setBufferSizeInFrames(target));
+                        }
+                    }
+                    settled = true;
+                    windowStartUnderruns = track.getUnderrunCount();
+                }
+                windowEnd = now + TUNE_WINDOW_MS;
+            }
+            if (!pumpSilence(discard, silence)) Thread.sleep(2);
+        }
+        synchronized (trackLock) {
+            if (!running) return false;
+            int target = tuner.finishWarmup();
+            if (target != OutputBufferTuner.NO_CHANGE) {
+                tuner.onApplied(track.setBufferSizeInFrames(target));
+            }
+        }
+        return running;
+    }
+
+    private static String performanceModeName(int mode) {
+        switch (mode) {
+            case AudioTrack.PERFORMANCE_MODE_LOW_LATENCY: return "LOW_LATENCY";
+            case AudioTrack.PERFORMANCE_MODE_POWER_SAVING: return "POWER_SAVING";
+            case AudioTrack.PERFORMANCE_MODE_NONE: return "NONE";
+            default: return "UNKNOWN(" + mode + ")";
         }
     }
 
