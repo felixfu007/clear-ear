@@ -10,7 +10,8 @@ import android.content.SharedPreferences;
  * one-time conservative-mode migration stays in MainActivity.
  *
  * <p>Ranges, defaults and clamping live in the android-free {@link ControlLimits}
- * (backlog #15) so they can be JVM-tested; the constants below are aliases. Note that
+ * (backlog #15) so they can be JVM-tested; the DEFAULT_* constants below are aliases
+ * used by {@link #load}. Note that
  * MainActivity does not call {@link #load} (it must migrate conservative mode between
  * reading gain and the flag) but applies the same ControlLimits rules itself; when
  * changing the read order or rules, update both places.
@@ -24,11 +25,6 @@ final class ControlPreferences {
     static final String KEY_CONSERVATIVE = "conservative_mode";
     static final String KEY_BALANCE = "balance";
     static final String KEY_NOISE_SUPPRESSION_TEST = "noise_suppression_test";
-
-    static final int EQ_MIN = ControlLimits.EQ_MIN, EQ_MAX = ControlLimits.EQ_MAX;
-    static final int GAIN_MIN = ControlLimits.GAIN_MIN, GAIN_MAX = ControlLimits.GAIN_MAX;
-    static final int GAIN_CONSERVATIVE_MAX = ControlLimits.GAIN_CONSERVATIVE_MAX;
-    static final int BALANCE_LIMIT = ControlLimits.BALANCE_LIMIT;
 
     static final int DEFAULT_LOW = ControlLimits.DEFAULT_LOW, DEFAULT_MID = ControlLimits.DEFAULT_MID;
     static final int DEFAULT_HIGH = ControlLimits.DEFAULT_HIGH, DEFAULT_GAIN = ControlLimits.DEFAULT_GAIN;
@@ -77,9 +73,5 @@ final class ControlPreferences {
         } catch (ClassCastException e) {
             return fallback;
         }
-    }
-
-    static int clamp(int value, int min, int max) {
-        return ControlLimits.clamp(value, min, max);
     }
 }

@@ -38,6 +38,12 @@ jobs:
           javac -encoding UTF-8 -d build/test-classes app/src/main/java/com/clearear/AudioProcessor.java app/src/main/java/com/clearear/AudioCleanup.java app/src/main/java/com/clearear/NoiseSuppressorController.java app/src/main/java/com/clearear/ControlLimits.java tests/com/clearear/AudioProcessorTest.java
           java -cp build/test-classes com.clearear.AudioProcessorTest
 
+      - name: 停止文案測試（StopMessages）
+        run: |
+          mkdir -p build/test-classes-stop
+          javac -encoding UTF-8 -d build/test-classes-stop app/src/main/java/com/clearear/StopMessages.java app/src/main/java/com/clearear/NoiseSuppressorController.java app/src/main/java/com/clearear/AudioCleanup.java tests/com/clearear/StopMessagesTest.java
+          java -cp build/test-classes-stop com.clearear.StopMessagesTest
+
   build-release:
     name: assembleRelease（R8）
     runs-on: ubuntu-latest
