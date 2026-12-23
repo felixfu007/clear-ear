@@ -111,6 +111,13 @@ public final class AudioProcessorTest {
         testFeedbackStopGainZero();
         testFeedbackExtremeStaysUnderCeiling();
         testFeedbackLoopAllocatesNothing();
+        testFeedbackCausalTimingMatchesLoopDelay();
+        testFeedbackExponentialDecayNeverConfirms();
+        testFeedbackLinearFadeAndAbruptEndNeverConfirm();
+        testFeedbackRepeatedChimeAtPlus18NeverConfirms();
+        testFeedbackReverberantAlarmsAndKnockNeverConfirm();
+        testFeedbackDeepReprobeGatingBackoffAndDuty();
+        testFeedbackPersistentStopCountsOnlyConfirmedTone();
         System.out.println("AudioProcessor tests passed");
     }
 
@@ -2138,5 +2145,221 @@ public final class AudioProcessorTest {
                 + loop.n + " samples, probes " + loop.processor.feedbackProbeCount()
                 + ", events " + loop.processor.feedbackEventCount()
                 + ", stop " + loop.processor.feedbackStopRequested() + ")");
+    }
+
+    // ---- B-3 (2026-12-23): confirmation needs causal evidence synchronised with the duck ----
+
+    /** Open loop (no acoustic path): external source + mic noise; returns the processor. */
+    private static AudioProcessor runOpen(Source source, double seconds, float gainDb) {
+        FeedbackLoop loop = new FeedbackLoop(
+                new AudioProcessor.Controls(0, 0, 0, gainDb, false, false, 0), 480, -100);
+        loop.pathOn = false;
+        loop.run(source, seconds);
+        require(loop.maxAbs <= 8192, "hard ceiling exceeded");
+        return loop.processor;
+    }
+
+    private static double sine3100(long n) {
+        return Math.sin(2 * Math.PI * 3100 * n / RATE);
+    }
+
+    /**
+     * Causality: with the two-stage probe a loop of delay D confirms only after the step
+     * (D) and the timed rise after the partial reopening (another D), i.e. >= 2 D after the
+     * probe started; wired loops confirm within about 100 ms.
+     */
+    private static void testFeedbackCausalTimingMatchesLoopDelay() {
+        for (int delay : new int[] {240, 480, 1440, 4800, 9600, 12000}) {
+            FeedbackLoop loop = new FeedbackLoop(GAIN12, delay, 4);
+            require(loop.runUntilEvent(SILENT, 10), "loop " + delay + " must be confirmed");
+            AudioProcessor p = loop.processor;
+            double waited = (p.processedSamples() - p.feedbackLastProbeSample()) / (double) RATE;
+            double loopSeconds = delay / (double) RATE;
+            require(waited >= 2 * loopSeconds - 0.006, "confirmation before 2 D cannot be causal (loop "
+                    + delay + ": " + waited + " s)");
+            require(waited <= 2 * loopSeconds + 0.1, "confirmation too late (loop " + delay + ": " + waited + " s)");
+            System.out.println("  causal probe, loop " + Math.round(loopSeconds * 1000) + " ms: confirmed "
+                    + Math.round(waited * 1000) + " ms after its probe started (probes " + p.feedbackProbeCount() + ")");
+        }
+    }
+
+    /** Steady 3.1 kHz tone, then exponential decay 30..190 dB/s: never confirmed (+6/12/18 dB). */
+    private static void testFeedbackExponentialDecayNeverConfirms() {
+        for (double rate : new double[] {30, 60, 100, 140, 190}) {
+            for (double hold : new double[] {0.03, 0.05, 0.1, 0.2, 0.3}) {
+                for (float gain : new float[] {6, 12, 18}) {
+                    AudioProcessor p = runOpen(n -> {
+                        double t = n / (double) RATE;
+                        return 0.1 * (t < hold ? 1 : Math.pow(10, -rate * (t - hold) / 20)) * sine3100(n);
+                    }, 2, gain);
+                    requireNoFeedbackChange(p, "exponential decay " + rate + " dB/s after " + hold + " s, +" + gain);
+                }
+            }
+        }
+    }
+
+    /** Linear fade-out over 20..300 ms, and an abrupt end at every sub-frame offset. */
+    private static void testFeedbackLinearFadeAndAbruptEndNeverConfirm() {
+        for (double fade : new double[] {0.02, 0.05, 0.1, 0.2, 0.3}) {
+            for (double hold : new double[] {0.03, 0.05, 0.1, 0.2}) {
+                for (float gain : new float[] {6, 12, 18}) {
+                    AudioProcessor p = runOpen(n -> {
+                        double t = n / (double) RATE;
+                        return 0.1 * (t < hold ? 1 : Math.max(0, 1 - (t - hold) / fade)) * sine3100(n);
+                    }, 2, gain);
+                    requireNoFeedbackChange(p, "linear fade " + fade + " s after " + hold + " s, +" + gain);
+                }
+            }
+        }
+        for (int offset = 0; offset < 480; offset += 7) {
+            final int end = 4800 + offset;
+            AudioProcessor p = runOpen(n -> n < end ? 0.1 * sine3100(n) : 0, 1, 12);
+            requireNoFeedbackChange(p, "abrupt end at sample " + end);
+        }
+    }
+
+    /** A chime every 5 s decaying 40 / 60 dB/s at +18 dB (v0.2 stopped on this within 15 s). */
+    private static void testFeedbackRepeatedChimeAtPlus18NeverConfirms() {
+        for (double rate : new double[] {40, 60}) {
+            AudioProcessor p = runOpen(n -> {
+                double t = n / (double) RATE;
+                return 0.1 * Math.pow(10, -rate * (t % 5.0) / 20) * sine3100(n);
+            }, 20, 18);
+            require(p.feedbackProbeCount() >= 4, "each chime is probed");
+            requireNoFeedbackChange(p, "chime " + rate + " dB/s every 5 s at +18");
+        }
+    }
+
+    /**
+     * 3.1 kHz source gated as temporal-3, temporal-4 or a single 20 ms knock (every 3 s),
+     * plus a reverberant tail (energy builds and decays with RT60; direct-to-reverberant
+     * ratio DRR): RT60 0.2/0.4/0.6/0.8 s x DRR -10/0/+10 dB x gain +6/+12/+18 dB.
+     */
+    private static void testFeedbackReverberantAlarmsAndKnockNeverConfirm() {
+        String[] names = {"temporal-3", "temporal-4", "knock"};
+        java.util.function.DoublePredicate[] gates = {
+            t -> { double c = t % 4.0; return c < 3.0 && c % 1.0 < 0.5; },
+            t -> { double c = t % 5.8; return c < 0.8 && c % 0.2 < 0.1; },
+            t -> t % 3.0 < 0.02,
+        };
+        int runs = 0;
+        for (int k = 0; k < gates.length; k++) {
+            for (double rt60 : new double[] {0.2, 0.4, 0.6, 0.8}) {
+                for (double drr : new double[] {-10, 0, 10}) {
+                    for (float gain : new float[] {6, 12, 18}) {
+                        AudioProcessor p = runOpen(reverberant(gates[k], rt60, drr), 9, gain);
+                        requireNoFeedbackChange(p, names[k] + " RT60 " + rt60 + " DRR " + drr + " +" + gain);
+                        runs++;
+                    }
+                }
+            }
+        }
+        require(runs == 108, "reverberation matrix must cover 108 cases");
+    }
+
+    /** Direct gated tone + reverberant tone whose envelope follows the gate with RT60. */
+    private static Source reverberant(java.util.function.DoublePredicate on, double rt60, double drrDb) {
+        double perSample = Math.pow(10, -60.0 / 20 / (rt60 * RATE));
+        double reverbAmplitude = 0.1 * Math.pow(10, -drrDb / 20);
+        double[] envelope = {0};
+        long[] last = {-1};
+        return n -> {
+            boolean active = on.test(n / (double) RATE);
+            if (n != last[0]) {
+                envelope[0] = active ? 1 - (1 - envelope[0]) * perSample : envelope[0] * perSample;
+                last[0] = n;
+            }
+            return (active ? 0.1 * sine3100(n) : 0)
+                    + reverbAmplitude * envelope[0] * Math.sin(2 * Math.PI * 3100 * n / RATE + 1.3);
+        };
+    }
+
+    /**
+     * D-6 (decided): -24 dB re-probe only when the tone is very loud; failed deep re-probes
+     * of one tone back off 1 -> 2 -> 4 s (cap 4 s); an interruption resets. NIT4: duty
+     * limits for a continuous loud external tone.
+     */
+    private static void testFeedbackDeepReprobeGatingBackoffAndDuty() {
+        // Moderate tone (input -40 dBFS, +12 dB: estimated output -28 dBFS): never deeper than -12 dB.
+        AudioProcessor quiet = runOpen(n -> 0.01 * sine3100(n), 6, 12);
+        requireNoFeedbackChange(quiet, "moderate continuous tone");
+        require(quiet.feedbackProbeCount() >= 3, "moderate tone is re-probed");
+        float[] minDuck = {1f};
+        // Loud tone (input -20 dBFS, +12 dB: estimated output -8 dBFS): deep re-probes with back-off.
+        FeedbackLoop loud = new FeedbackLoop(GAIN12, 480, -100);
+        loud.pathOn = false;
+        long[] starts = new long[16];
+        int count = 0;
+        long deep = 0, ducked = 0, deepLate = 0;
+        Source tone = n -> 0.1 * sine3100(n);
+        while (loud.n < 30L * RATE) {
+            loud.block(tone);
+            AudioProcessor p = loud.processor;
+            if (p.feedbackProbeCount() > count && count < starts.length) starts[count++] = p.feedbackLastProbeSample();
+            float d = p.duckGain();
+            minDuck[0] = Math.min(minDuck[0], d);
+            if (d < AudioProcessor.DUCK_GAIN - 1e-4f) {
+                deep += BLOCK;
+                if (loud.n > 10L * RATE) deepLate += BLOCK;
+            }
+            if (d < 0.99f) ducked += BLOCK;
+        }
+        requireNoFeedbackChange(loud.processor, "loud continuous tone");
+        require(minDuck[0] >= AudioProcessor.DUCK_REPROBE_GAIN - 1e-6f, "never below -24 dB");
+        require(minDuck[0] < AudioProcessor.DUCK_GAIN - 1e-3f, "a loud tone gets the deep re-probe");
+        require(count >= 6, "loud tone probes: " + count);
+        double[] minGap = {1.0, 2.0, 4.0, 4.0, 4.0};
+        for (int i = 1; i < 6; i++) {
+            double gap = (starts[i] - starts[i - 1]) / (double) RATE;
+            require(gap >= minGap[i - 1], "re-probe " + i + " too early: " + gap + " s");
+            require(gap <= AudioProcessor.REPROBE_MAX_SECONDS + AudioProcessor.PROBE_WINDOW_SECONDS,
+                    "back-off must be capped at 4 s: " + gap + " s");
+        }
+        double total = loud.n;
+        double deepDuty = deep / total, deepDutyLate = deepLate / (total - 10.0 * RATE), duckDuty = ducked / total;
+        // Asymptotic deep duty <= drop window / (4 s cap + drop window) = 0.07, plus ramps.
+        require(deepDutyLate <= 0.09, "deep re-probe duty after 10 s " + deepDutyLate);
+        require(deepDuty <= 0.10, "deep re-probe duty over 30 s " + deepDuty);
+        require(duckDuty <= 0.20, "total ducked duty over 30 s " + duckDuty);
+        System.out.println("  D-6 loud continuous tone 30 s: deep duty " + Math.round(deepDuty * 1000) / 10.0
+                + " % (after 10 s " + Math.round(deepDutyLate * 1000) / 10.0 + " %), ducked "
+                + Math.round(duckDuty * 1000) / 10.0 + " %");
+        // An interruption (>= 2 frames) resets the back-off: the next onset is a first -12 dB probe.
+        FeedbackLoop gap = new FeedbackLoop(GAIN12, 480, -100);
+        gap.pathOn = false;
+        gap.run(tone, 4);
+        int before = gap.processor.feedbackProbeCount();
+        gap.run(SILENT, 0.1);
+        float lowest = 1f;
+        long end = gap.n + RATE / 2;
+        while (gap.n < end) {
+            gap.block(tone);
+            lowest = Math.min(lowest, gap.processor.duckGain());
+        }
+        require(gap.processor.feedbackProbeCount() == before + 1, "a new onset after a gap is probed at once");
+        require(lowest >= AudioProcessor.DUCK_GAIN - 1e-6f, "after an interruption the probe is -12 dB again");
+    }
+
+    /**
+     * NIT1: in CONFIRMED only detections of the confirmed tone (|bin - trackBin| <= 2) extend
+     * the hold and count towards S-a; an unrelated external tone that starts right after
+     * the confirmation must not keep the state alive or stop the processor.
+     */
+    private static void testFeedbackPersistentStopCountsOnlyConfirmedTone() {
+        FeedbackLoop loop = new FeedbackLoop(GAIN12, 480, 4);
+        require(loop.runUntilEvent(SILENT, 5), "feedback must be confirmed");
+        AudioProcessor p = loop.processor;
+        int confirmedBin = p.feedbackTrackBin();
+        Source other = n -> 0.1 * Math.sin(2 * Math.PI * 1500 * n / RATE);
+        boolean leftConfirmed = false;
+        long end = loop.n + 3L * RATE;
+        while (loop.n < end) {
+            loop.block(other);
+            if (p.feedbackState() != AudioProcessor.FEEDBACK_CONFIRMED) leftConfirmed = true;
+        }
+        require(leftConfirmed, "an unrelated tone must not hold the CONFIRMED state");
+        require(!p.feedbackStopRequested(), "an unrelated tone must not trigger S-a");
+        require(p.feedbackEventCount() == 1, "the 1.5 kHz external tone is not a second event");
+        require(Math.abs(confirmedBin - Math.round(3000 * 512.0 / RATE)) <= 2, "confirmed bin is the 3 kHz howl");
     }
 }

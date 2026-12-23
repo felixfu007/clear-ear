@@ -21,14 +21,17 @@ package com.clearear;
  *     gain x fade -> +-CEILING hard clip (still the final stage).</li>
  * </ul>
  *
- * <p>Backlog #13 step 3 (feedback detection, proposal v0.2 "confirm before permanent",
- * docs/design/feedback-detection-proposal.md): a side-chain {@link FeedbackDetector}
- * analyses the high-passed input. On a detection the duck multiplier (after the
- * compressor, before the clip; always in [0, 1]) ramps to -12 dB within 2 ms (PROBE).
- * Only if the input peak at that frequency then drops with the duck is it confirmed
- * as feedback: the makeup gain is capped 6 dB lower and the confirmation counts
- * towards the stop conditions S-a / S-b / S-c. Otherwise the sound is external: the
- * duck recovers and nothing is reduced, counted or stopped. Everything runs on the
+ * <p>Backlog #13 step 3 (feedback detection, proposal v0.3 "confirm before permanent"
+ * with causal evidence, docs/design/feedback-detection-proposal.md): a side-chain
+ * {@link FeedbackDetector} analyses the high-passed input. On a detection the duck
+ * multiplier (after the compressor, before the clip; always in [0, 1]) ramps to -12 dB
+ * within 2 ms. Two-stage probe: (DOWN) the loop-difference L[s] - L[s - D^] of the
+ * tracked tone must step down by about the duck depth at some lag D^; (RELEASE) the
+ * duck partly reopens to -6 dB and the same loop-difference must step up by about 6 dB
+ * exactly D^ (+-1 frame) later. Only then is it feedback: the makeup gain is capped
+ * 6 dB lower and the confirmation counts towards S-a / S-b / S-c. Otherwise the sound
+ * is external (also any natural decay, fade or reverberant tail): the duck recovers
+ * and nothing is reduced, counted or stopped. Everything runs on the
  * audio thread; no allocation, no locks, no extra buffering (0 ms added latency).
  */
 final class AudioProcessor {
@@ -74,32 +77,65 @@ final class AudioProcessor {
     /** Linear duck floor, 10^(-12/20) = 0.2512. */
     static final float DUCK_GAIN = (float) Math.pow(10, DUCK_DB / 20);
     /**
-     * Duck depth when the SAME persistent tone is probed again after an "external"
-     * verdict (proposal v0.2 D-6, pending decision). A howl whose loop gain exceeds 1
-     * by more than 12 dB can stay saturated under a -12 dB duck and show no drop; the
-     * deeper re-probe still exposes it. Set equal to DUCK_DB to disable escalation.
+     * D-6 (decided 2026-12-23, adopted with changes): duck depth when the SAME persistent
+     * tone is probed again after an "external" verdict, used only if the tone is very
+     * loud (input peak >= DEEP_INPUT_MIN_DB or estimated output >= DEEP_OUTPUT_MIN_DB);
+     * otherwise a re-probe stays at -12 dB. A howl whose loop gain exceeds 1 by more than
+     * 12 dB can stay saturated under -12 dB and show no drop; -24 dB still exposes it.
      */
     static final float DUCK_REPROBE_DB = -24f;
     static final float DUCK_REPROBE_GAIN = (float) Math.pow(10, DUCK_REPROBE_DB / 20);
+    /** D-6: deep re-probe only at or above this input peak (dBFS)... */
+    static final float DEEP_INPUT_MIN_DB = -6f;
+    /** ...or at or above this estimated pre-duck output (dBFS). */
+    static final float DEEP_OUTPUT_MIN_DB = -18f;
     /** The duck reaches its floor within this time after a detection (linear ramp). */
     static final float DUCK_RAMP_SECONDS = 0.002f;
     /**
-     * Longest PROBE: the duck is held while waiting for the input peak to follow it.
-     * Conservative fixed upper bound covering Bluetooth loop delays up to about 280 ms
-     * (300 ms minus 10.7 ms analysis window, 5 ms hop and the 2 ms ramp).
+     * DOWN stage: the step drop must start within this time after the probe started.
+     * Conservative fixed upper bound covering loop delays up to about 280 ms (300 ms
+     * minus 10.7 ms analysis window, 5 ms hop and the 2 ms ramp). D-7 (per route type)
+     * waits for the R-4 device measurement.
      */
-    static final float PROBE_WINDOW_SECONDS = 0.300f;
-    /** Confirmation: input peak drop below the probe's running maximum, in dB. */
-    static final float CONFIRM_DROP_DB = 6f;
+    static final float DROP_WINDOW_SECONDS = 0.300f;
     /**
-     * A larger drop means the tone vanished (typically an external tone that ended);
-     * such frames do not count towards confirmation.
+     * Longest whole two-stage probe (DOWN + RELEASE): RELEASE ends at the latest one
+     * measured loop delay (<= DROP_WINDOW) plus a few frames after the release.
      */
-    static final float CONFIRM_DROP_MAX_DB = 40f;
+    static final float PROBE_WINDOW_SECONDS = 0.650f;
+    /**
+     * DOWN stage, -12 dB probe: the loop-difference e_j = L[s] - L[s - j] must drop by at
+     * least this (the ruling's ">= 6 dB") and at most depth + DOWN_EXCESS_DB, at s = j.
+     * Scales with the probe depth (half the depth).
+     */
+    static final float CONFIRM_DROP_DB = 6f;
+    /** DOWN stage upper bound: drop <= depth + this (a vanished tone drops far more). */
+    static final float DOWN_EXCESS_DB = 4f;
     /** The tracked bin must stay this far above the band mean (tone still present). */
     static final float CONFIRM_TONAL_DB = 6f;
-    /** Consecutive analysis frames that must meet the drop conditions. */
-    static final int CONFIRM_FRAMES = 2;
+    /**
+     * RELEASE stage: the duck partly reopens by half the probe depth (-12 -> -6 dB,
+     * advisor: not back to 0 dB); e_j must then jump up by that reopening
+     * (+-RELEASE_TOLERANCE_DB) exactly at release + D^ (+-RISE_TOLERANCE_FRAMES).
+     */
+    static final float RELEASE_FRACTION = 0.5f;
+    static final float RELEASE_TOLERANCE_DB = 3f;
+    /** Analysis frames skipped after a boundary (the 10.7 ms window smears a step). */
+    static final int SMEAR_FRAMES = 2;
+    /** Frames averaged on each side of a boundary (fewer for lags below this). */
+    static final int SEGMENT_FRAMES = 3;
+    /** At least this many frames per segment, so the spread check means something. */
+    static final int MIN_SEGMENT_FRAMES = 2;
+    /** Max spread of e_j within a segment; beating at a wrong lag exceeds it. */
+    static final float SEGMENT_SPREAD_DB = 4.5f;
+    /** At the rise the level must still be this far below the probe-start level. */
+    static final float RECOVERY_MARGIN_DB = 1f;
+    /** Detection frames kept from before the probe (lag comparisons reach back this far). */
+    static final int PRE_FRAMES = 3;
+    /** Allowed deviation of the rise from release + D^, in analysis frames (+-5 ms). */
+    static final int RISE_TOLERANCE_FRAMES = 1;
+    /** D-6 back-off: failed deep re-probes of one tone double the wait, up to this. */
+    static final float REPROBE_MAX_SECONDS = 4.0f;
     /** D-3: after a confirmation, hold the duck this long after the last detection. */
     static final float CONFIRMED_HOLD_SECONDS = 0.100f;
     /** Permanent makeup gain reduction per confirmed event (whole dB). */
@@ -129,6 +165,8 @@ final class AudioProcessor {
     static final int FEEDBACK_IDLE = 0;
     static final int FEEDBACK_PROBE = 1;
     static final int FEEDBACK_CONFIRMED = 2;
+    /** Second probe stage: duck partly reopened, waiting for the timed rise. */
+    static final int FEEDBACK_PROBE_RELEASE = 3;
 
     /**
      * Immutable control snapshot published by the UI. Values are stored as given;
@@ -217,6 +255,12 @@ final class AudioProcessor {
     private float duckStep;
     /** Bin of a locked tone whose lock ran out by time (same tone still present), or -1. */
     private int reprobeBin = -1;
+    /** D-6 back-off: consecutive failed deep re-probes of the current tone (reset when it stops). */
+    private int deepFailures;
+    private boolean probeDeep;
+    /** Duck may ramp UP to duckFloor (RELEASE stage only); otherwise ducking never rises. */
+    private boolean duckRampUp;
+    private final long dropWindowSamples;
     private final long probeWindowSamples;
     private final long holdSamples;
     private final long persistentStopSamples;
@@ -228,9 +272,15 @@ final class AudioProcessor {
     private boolean duckDown;
     private int feedbackState = FEEDBACK_IDLE;
     private int trackBin = -1;
-    /** PROBE reference: lowest level of the tone over the frames that detected it. */
-    private float probeReferenceDb;
-    private int dropFrames;
+    // Two-stage causal probe (DOWN, then RELEASE).
+    private float probeDepthDb;
+    /** Measured loop delay D^ (samples): half-step crossing minus probe start. */
+    private long loopDelay;
+    /** Tracked-bin level per frame: PRE_FRAMES before the probe, then s = 0, 1, ... */
+    private final float[] probeLevels;
+    private int probeFrames;
+    private int releaseFrame;
+    private final int maxLagFrames;
     private long probeStart = -1;
     private long confirmTime = -1;
     private long holdUntil;
@@ -280,7 +330,10 @@ final class AudioProcessor {
         detector = new FeedbackDetector(sampleRate);
         rampSamples = Math.max(1, Math.round(DUCK_RAMP_SECONDS * sampleRate));
         duckStep = (1f - DUCK_GAIN) / rampSamples;
+        dropWindowSamples = Math.round(DROP_WINDOW_SECONDS * (double) sampleRate);
         probeWindowSamples = Math.round(PROBE_WINDOW_SECONDS * (double) sampleRate);
+        maxLagFrames = (int) (dropWindowSamples / detector.hop);
+        probeLevels = new float[PRE_FRAMES + (int) (probeWindowSamples / detector.hop) + 8];
         holdSamples = Math.round(CONFIRMED_HOLD_SECONDS * (double) sampleRate);
         persistentStopSamples = Math.round(
                 (STOP_PERSISTENT_SECONDS + LOOP_ALLOWANCE_SECONDS) * (double) sampleRate);
@@ -413,8 +466,13 @@ final class AudioProcessor {
         // Feedback duck: after the compressor (so the compressor cannot undo it), before
         // the channel gains and the final clip. Always in [0, 1]: only ever quieter.
         if (duckDown) {
-            // Never moves up while ducking (already below a shallower new floor: stay).
-            if (duck > duckFloor) duck = Math.max(duckFloor, duck - duckStep);
+            // Never moves up while ducking (already below a shallower new floor: stay),
+            // except the controlled 2 ms partial reopening of the RELEASE probe stage.
+            if (duck > duckFloor) {
+                duck = Math.max(duckFloor, duck - duckStep);
+            } else if (duckRampUp && duck < duckFloor) {
+                duck = Math.min(duckFloor, duck + duckStep);
+            }
         } else {
             duck = Math.min(1f, approach(duck, 1f, riseStep, fallStep, GAIN_SNAP));
         }
@@ -440,53 +498,113 @@ final class AudioProcessor {
                     if (lockMisses >= LOCK_MISS_FRAMES) {
                         lockBin = -1; // the tone ended: a later tone is a new first probe
                         reprobeBin = -1;
+                        deepFailures = 0;
                     } else if (clock >= lockUntil) {
-                        reprobeBin = lockBin; // same tone still present: re-probe deeper
+                        reprobeBin = lockBin; // same tone still present: re-probe
                         lockBin = -1;
                     }
                 } else if (reprobeBin >= 0 && !(candidate
                         && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE)) {
                     reprobeBin = -1;
+                    deepFailures = 0;
                 }
                 if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)) {
-                    boolean deep = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE;
+                    boolean reprobe = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE;
+                    if (!reprobe) deepFailures = 0;
+                    // D-6: the deeper re-probe only for a very loud tone.
+                    float levelDb = d.peakLevelDb();
+                    probeDeep = reprobe && (levelDb >= DEEP_INPUT_MIN_DB
+                            || levelDb + outputOffsetDb(bin) >= DEEP_OUTPUT_MIN_DB);
                     reprobeBin = -1;
                     feedbackState = FEEDBACK_PROBE;
                     trackBin = bin;
-                    probeReferenceDb = d.recentMinLevelDb();
-                    dropFrames = 0;
+                    probeDepthDb = probeDeep ? -DUCK_REPROBE_DB : -DUCK_DB;
+                    // Probe level record: PRE_FRAMES detection frames before, then s = 0 here.
+                    for (int back = 1; back <= PRE_FRAMES; back++) {
+                        probeLevels[PRE_FRAMES - back] = d.historyLevelDb(back);
+                    }
+                    probeLevels[PRE_FRAMES] = d.binLevelDb(bin);
+                    probeFrames = 1;
                     probeStart = clock;
-                    setDuckFloor(deep ? DUCK_REPROBE_GAIN : DUCK_GAIN);
+                    duckRampUp = false;
+                    setDuckFloor(probeDeep ? DUCK_REPROBE_GAIN : DUCK_GAIN);
                     duckDown = true;
                     probeCount++;
                 }
                 break;
             case FEEDBACK_PROBE: {
-                // Drop below the tone's own floor before the probe: a duck-caused drop of a
-                // feedback tone (~12 dB step one loop delay later) qualifies; the natural
-                // wobble of an external tone (within its pre-probe range) does not.
-                float level = d.binLevelDb(trackBin);
-                float drop = probeReferenceDb - level;
-                boolean dropping = drop >= CONFIRM_DROP_DB && drop <= CONFIRM_DROP_MAX_DB
-                        && d.binTonal(trackBin, CONFIRM_TONAL_DB);
-                dropFrames = dropping ? dropFrames + 1 : 0;
-                if (dropFrames >= CONFIRM_FRAMES) {
+                // DOWN stage. In a feedback loop L(t) = L(t - D) + loop gain, so at lag j = D
+                // the loop-difference e_j[s] = L[s] - L[s - j] is smooth (multi-mode beating
+                // has period D and cancels) and drops by the duck depth exactly at s = j.
+                // A natural decay (reverberation, chime, fade) has a constant e_j: no jump.
+                int s = recordProbeLevel(d);
+                if (s < 0) {
+                    probeExternal();
+                    break;
+                }
+                // Test each lag exactly once: when its post-step segment has just completed.
+                for (int lag = 1; lag <= maxLagFrames; lag++) {
+                    int m = segmentFrames(lag);
+                    if (lag + SMEAR_FRAMES + m - 1 != s) continue;
+                    float jump = loopJump(lag, lag, m);
+                    if (!Float.isNaN(jump) && jump <= -CONFIRM_DROP_DB * (probeDepthDb / -DUCK_DB)
+                            && jump >= -(probeDepthDb + DOWN_EXCESS_DB)
+                            && d.binTonal(trackBin, CONFIRM_TONAL_DB)) {
+                        // Step at lag D^ = lag frames. Partly reopen the duck now.
+                        loopDelay = lag;
+                        releaseFrame = s;
+                        feedbackState = FEEDBACK_PROBE_RELEASE;
+                        float releaseDb = -probeDepthDb * (1f - RELEASE_FRACTION);
+                        setDuckFloor((float) Math.pow(10, releaseDb / 20));
+                        duckRampUp = true;
+                        break;
+                    }
+                }
+                if (feedbackState == FEEDBACK_PROBE && clock - probeStart >= dropWindowSamples) {
+                    probeExternal();
+                }
+                break;
+            }
+            case FEEDBACK_PROBE_RELEASE: {
+                // RELEASE stage: causal evidence. At the same lag D^, e_j must jump UP by the
+                // reopening (6 dB, +-RELEASE_TOLERANCE_DB) at release + D^ (+-1 frame).
+                int s = recordProbeLevel(d);
+                if (s < 0) {
+                    probeExternal();
+                    break;
+                }
+                int lag = (int) loopDelay;
+                int m = segmentFrames(lag);
+                float reopenDb = RELEASE_FRACTION * probeDepthDb;
+                boolean confirmed = false;
+                for (int k = -RISE_TOLERANCE_FRAMES; k <= RISE_TOLERANCE_FRAMES; k++) {
+                    int boundary = releaseFrame + lag + k;
+                    if (boundary + SMEAR_FRAMES + m - 1 != s) continue;
+                    float jump = loopJump(lag, boundary, m);
+                    // Still ducked by depth - reopen: a feedback tone cannot regain its
+                    // pre-probe level (it would need > 9 dB growth per loop); a sound that
+                    // resumes (next beep) does.
+                    boolean stillBelow = probeLevels[PRE_FRAMES + s]
+                            <= probeLevels[PRE_FRAMES] - RECOVERY_MARGIN_DB;
+                    if (!Float.isNaN(jump) && jump >= reopenDb - RELEASE_TOLERANCE_DB
+                            && jump <= reopenDb + RELEASE_TOLERANCE_DB && stillBelow
+                            && d.binTonal(trackBin, CONFIRM_TONAL_DB)) {
+                        confirmed = true;
+                    }
+                }
+                if (confirmed) {
+                    duckRampUp = false;
+                    setDuckFloor(probeDeep ? DUCK_REPROBE_GAIN : DUCK_GAIN);
                     confirm();
-                } else if (clock - probeStart >= probeWindowSamples) {
-                    // The peak did not follow the duck: external sound. Recover quickly,
-                    // reduce nothing, count nothing; ignore this tone until it ends or
-                    // REPROBE_SECONDS pass (then it is probed again).
-                    feedbackState = FEEDBACK_IDLE;
-                    duckDown = false;
-                    lockBin = trackBin;
-                    lockUntil = clock + reprobeSamples;
-                    lockMisses = 0;
-                    externalCount++;
+                } else if (s >= releaseFrame + lag + RISE_TOLERANCE_FRAMES + SMEAR_FRAMES + m - 1
+                        || clock - probeStart >= probeWindowSamples) {
+                    probeExternal();
                 }
                 break;
             }
             default: // FEEDBACK_CONFIRMED
-                if (judged) {
+                // NIT1: only detections of the confirmed tone extend the hold / count for S-a.
+                if (judged && Math.abs(bin - trackBin) <= LOCK_BIN_TOLERANCE) {
                     holdUntil = clock + holdSamples;
                     duckDown = true;
                     // S-a: detected without any gap >= the hold since the confirmation
@@ -501,6 +619,62 @@ final class AudioProcessor {
                 }
                 break;
         }
+    }
+
+    /** Records the tracked-bin level of this frame; returns its index s, or -1 if full. */
+    private int recordProbeLevel(FeedbackDetector d) {
+        int s = probeFrames;
+        if (PRE_FRAMES + s >= probeLevels.length) return -1;
+        probeLevels[PRE_FRAMES + s] = d.binLevelDb(trackBin);
+        probeFrames++;
+        return s;
+    }
+
+    private static int segmentFrames(int lag) {
+        return Math.max(MIN_SEGMENT_FRAMES, Math.min(SEGMENT_FRAMES, lag));
+    }
+
+    /**
+     * Jump of the loop-difference e[i] = L[i] - L[i - lag] across {@code boundary}: mean
+     * over [boundary + SMEAR_FRAMES, + m) minus mean over [boundary - m, boundary). NaN if
+     * either segment spreads by more than SEGMENT_SPREAD_DB (not a clean step at this lag).
+     * Allocation-free.
+     */
+    private float loopJump(int lag, int boundary, int m) {
+        float before = 0f, after = 0f;
+        float bMin = Float.MAX_VALUE, bMax = -Float.MAX_VALUE;
+        float aMin = Float.MAX_VALUE, aMax = -Float.MAX_VALUE;
+        for (int k = 0; k < m; k++) {
+            int i = boundary - m + k;
+            float e = probeLevels[PRE_FRAMES + i] - probeLevels[PRE_FRAMES + i - lag];
+            before += e;
+            bMin = Math.min(bMin, e);
+            bMax = Math.max(bMax, e);
+            int ia = boundary + SMEAR_FRAMES + k;
+            float ea = probeLevels[PRE_FRAMES + ia] - probeLevels[PRE_FRAMES + ia - lag];
+            after += ea;
+            aMin = Math.min(aMin, ea);
+            aMax = Math.max(aMax, ea);
+        }
+        if (bMax - bMin > SEGMENT_SPREAD_DB || aMax - aMin > SEGMENT_SPREAD_DB) return Float.NaN;
+        return (after - before) / m;
+    }
+
+    /**
+     * No causal evidence: external sound. Recover quickly (tau 50 ms), reduce nothing,
+     * count nothing; ignore this tone until it ends, or until the re-probe wait passes
+     * (1 s; D-6 back-off 1 -> 2 -> 4 s after failed deep re-probes of the same tone).
+     */
+    private void probeExternal() {
+        feedbackState = FEEDBACK_IDLE;
+        duckDown = false;
+        duckRampUp = false;
+        if (probeDeep) deepFailures++;
+        long wait = reprobeSamples << Math.min(deepFailures, 30);
+        lockBin = trackBin;
+        lockUntil = clock + Math.min(wait, Math.round(REPROBE_MAX_SECONDS * (double) sampleRate));
+        lockMisses = 0;
+        externalCount++;
     }
 
     /** Confirmed feedback: count, check S-b / S-c, else cap the makeup gain 6 dB lower. */
@@ -531,6 +705,7 @@ final class AudioProcessor {
     private void requestStop(int cause) {
         stopRequested = true;
         stopCause = cause;
+        duckRampUp = false;
         setDuckFloor(0f);
         duckDown = true;
     }
@@ -932,13 +1107,12 @@ final class AudioProcessor {
         }
 
         /**
-         * Lowest peak level over the last PERSIST_FRAMES candidate frames (the frames
-         * that made the current detection); the PROBE drop is measured from it.
+         * Peak level of the candidate frame {@code back} frames before the latest one
+         * (0 = latest; valid for back < PERSIST_FRAMES once detected, since detection
+         * requires PERSIST_FRAMES consecutive candidate frames).
          */
-        float recentMinLevelDb() {
-            float m = history[0];
-            for (int i = 1; i < PERSIST_FRAMES; i++) m = Math.min(m, history[i]);
-            return m;
+        float historyLevelDb(int back) {
+            return history[((historyPos - 1 - back) % PERSIST_FRAMES + 2 * PERSIST_FRAMES) % PERSIST_FRAMES];
         }
 
         /** Level (dBFS peak amplitude) of the strongest of bins k-1..k+1. */
