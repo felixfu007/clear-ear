@@ -118,6 +118,8 @@ public final class AudioProcessorTest {
         testFeedbackReverberantAlarmsAndKnockNeverConfirm();
         testFeedbackDeepReprobeGatingBackoffAndDuty();
         testFeedbackPersistentStopCountsOnlyConfirmedTone();
+        testFeedbackModulatedExternalTonesNeverStop();
+        testFeedbackAllReprobesBackOffAndLoudResets();
         System.out.println("AudioProcessor tests passed");
     }
 
@@ -2361,5 +2363,124 @@ public final class AudioProcessorTest {
         require(!p.feedbackStopRequested(), "an unrelated tone must not trigger S-a");
         require(p.feedbackEventCount() == 1, "the 1.5 kHz external tone is not a second event");
         require(Math.abs(confirmedBin - Math.round(3000 * 512.0 / RATE)) <= 2, "confirmed bin is the 3 kHz howl");
+    }
+
+    // ---- 2026-12-23 v0.4: modulated external tones (warble / fast-pulse alarms, electronic
+    // ringers, synthesiser tremolo) must never stop the processor ----
+
+    /**
+     * Representative points of the safety-reviewer sweeps (Am2 / LinAm / Trill / Adv steps):
+     * dB-sine and square amplitude modulation 10..24 Hz x depth 12..60 dB, linear vibrato,
+     * Hann-windowed trills and random same-pitch level steps, at +12 / +18 dB and at 0 dB
+     * (S-c path). Hard requirement: no stop (S-a / S-b / S-c all need the tone to follow
+     * the duck for 200 ms). False confirmations (-6 dB, counted) are reported.
+     */
+    private static void testFeedbackModulatedExternalTonesNeverStop() {
+        int runs = 0, events = 0;
+        for (double rate : new double[] {10, 12, 15, 20, 24}) {
+            for (double depth : new double[] {12, 30, 60}) {
+                for (int square = 0; square < 2; square++) {
+                    for (float gain : new float[] {0, 18}) {
+                        final boolean sq = square == 1;
+                        AudioProcessor p = runOpen(n -> {
+                            double t = n / (double) RATE;
+                            double m = sq ? 0.5 + 0.5 * Math.signum(Math.sin(2 * Math.PI * rate * t))
+                                    : 0.5 + 0.5 * Math.sin(2 * Math.PI * rate * t);
+                            return 0.1 * Math.pow(10, -depth / 20 * m) * sine3100(n);
+                        }, 15, gain);
+                        require(!p.feedbackStopRequested(), (sq ? "square" : "sine") + " AM " + rate + " Hz "
+                                + depth + " dB at +" + gain + " must not stop (cause " + p.feedbackStopCause() + ")");
+                        events += p.feedbackEventCount();
+                        runs++;
+                    }
+                }
+            }
+        }
+        for (double rate : new double[] {8, 12, 16, 20}) {
+            for (double index : new double[] {0.75, 1.0}) {
+                AudioProcessor p = runOpen(n -> {
+                    double t = n / (double) RATE;
+                    return 0.1 * (1 - index * (0.5 + 0.5 * Math.sin(2 * Math.PI * rate * t))) * sine3100(n);
+                }, 15, 18);
+                require(!p.feedbackStopRequested(), "linear vibrato " + rate + " Hz must not stop");
+                events += p.feedbackEventCount();
+                runs++;
+            }
+        }
+        for (double rate : new double[] {10, 16, 24}) {
+            AudioProcessor p = runOpen(n -> {
+                double t = n / (double) RATE;
+                double phase = (t * rate) % 1.0;
+                double w = phase < 0.5 ? 0.5 - 0.5 * Math.cos(2 * Math.PI * phase / 0.5) : 0;
+                return 0.1 * w * sine3100(n);
+            }, 15, 18);
+            require(!p.feedbackStopRequested(), "trill " + rate + " notes/s must not stop");
+            events += p.feedbackEventCount();
+            runs++;
+        }
+        for (int seed = 0; seed < 4; seed++) {
+            java.util.Random random = new java.util.Random(1000 + seed);
+            double[] level = {0.1};
+            long[] next = {0};
+            AudioProcessor p = runOpen(n -> {
+                if (n >= next[0]) {
+                    next[0] = n + (long) ((0.02 + random.nextDouble() * 0.28) * RATE);
+                    level[0] = Math.pow(10, (-34 + random.nextDouble() * 26) / 20);
+                }
+                return level[0] * sine3100(n);
+            }, 15, 18);
+            require(!p.feedbackStopRequested(), "random level steps (seed " + seed + ") must not stop");
+            events += p.feedbackEventCount();
+            runs++;
+        }
+        System.out.println("  modulated external tones: " + runs + " runs x 15 s, stops 0, false confirmations "
+                + events);
+    }
+
+    /**
+     * D-9 (decided): every failed re-probe of the same tone backs off 1 -> 2 -> 4 s, also at
+     * -12 dB; M1: a tone that becomes loud enough for the deep re-probe resets the wait to
+     * 1 s and is then probed at -24 dB.
+     */
+    private static void testFeedbackAllReprobesBackOffAndLoudResets() {
+        FeedbackLoop quiet = new FeedbackLoop(GAIN12, 480, -100);
+        quiet.pathOn = false;
+        long[] starts = new long[8];
+        int count = 0;
+        float lowest = 1f;
+        while (quiet.n < 20L * RATE) {
+            quiet.block(n -> 0.01 * sine3100(n));
+            AudioProcessor p = quiet.processor;
+            if (p.feedbackProbeCount() > count && count < starts.length) starts[count++] = p.feedbackLastProbeSample();
+            lowest = Math.min(lowest, p.duckGain());
+        }
+        requireNoFeedbackChange(quiet.processor, "moderate continuous tone");
+        require(lowest >= AudioProcessor.DUCK_GAIN - 1e-6f, "moderate tone stays at -12 dB");
+        double[] minGap = {1.0, 2.0, 4.0, 4.0};
+        for (int i = 1; i <= 4; i++) {
+            double gap = (starts[i] - starts[i - 1]) / (double) RATE;
+            require(gap >= minGap[i - 1] && gap <= AudioProcessor.REPROBE_MAX_SECONDS + AudioProcessor.PROBE_WINDOW_SECONDS,
+                    "D-9 re-probe gap " + i + ": " + gap + " s");
+        }
+        // M1: moderate for 8 s (back-off grows to 4 s), then 10x louder: re-probed at -24 dB
+        // no later than 1 s (+ one probe) after the change.
+        FeedbackLoop rising = new FeedbackLoop(GAIN12, 480, -100);
+        rising.pathOn = false;
+        Source step = n -> (n < 8L * RATE ? 0.01 : 0.1) * sine3100(n);
+        rising.run(step, 8);
+        int before = rising.processor.feedbackProbeCount();
+        float deepest = 1f;
+        long firstNew = -1;
+        while (rising.n < 10L * RATE) {
+            rising.block(step);
+            deepest = Math.min(deepest, rising.processor.duckGain());
+            if (firstNew < 0 && rising.processor.feedbackProbeCount() > before) {
+                firstNew = rising.processor.feedbackLastProbeSample();
+            }
+        }
+        require(firstNew > 0 && firstNew - 8L * RATE <= (long) ((AudioProcessor.REPROBE_SECONDS
+                + AudioProcessor.PROBE_WINDOW_SECONDS) * RATE), "M1: loud tone re-probed within about 1 s");
+        require(deepest < AudioProcessor.DUCK_GAIN - 1e-3f, "M1: the re-probe after getting loud is -24 dB");
+        requireNoFeedbackChange(rising.processor, "tone getting louder");
     }
 }

@@ -128,10 +128,19 @@ final class AudioProcessor {
     static final int MIN_SEGMENT_FRAMES = 2;
     /** Max spread of e_j within a segment; beating at a wrong lag exceeds it. */
     static final float SEGMENT_SPREAD_DB = 4.5f;
+    /**
+     * NIT5 / stop verification: S-a, S-b and S-c need the tone to stay >= (12 - this) dB
+     * below its pre-probe level for a whole FOLLOW_WINDOW_FRAMES window (it follows the
+     * duck). A wrongly confirmed external tone (e.g. deep amplitude modulation) regains
+     * its level within one modulation period and so can never stop the processor.
+     */
+    static final float FOLLOW_MARGIN_DB = 3f;
     /** At the rise the level must still be this far below the probe-start level. */
     static final float RECOVERY_MARGIN_DB = 1f;
     /** Detection frames kept from before the probe (lag comparisons reach back this far). */
     static final int PRE_FRAMES = 3;
+    /** Stop verification tests only the confirmed D^ +- this many frames. */
+    static final int VERIFY_LAG_TOLERANCE_FRAMES = 2;
     /** Allowed deviation of the rise from release + D^, in analysis frames (+-5 ms). */
     static final int RISE_TOLERANCE_FRAMES = 1;
     /** D-6 back-off: failed deep re-probes of one tone double the wait, up to this. */
@@ -167,6 +176,10 @@ final class AudioProcessor {
     static final int FEEDBACK_CONFIRMED = 2;
     /** Second probe stage: duck partly reopened, waiting for the timed rise. */
     static final int FEEDBACK_PROBE_RELEASE = 3;
+    /** S-b / S-c pending: verifying that the tone follows the re-applied duck. */
+    static final int FEEDBACK_STOP_PENDING = 4;
+    /** NIT5 follow window: 40 frames = 200 ms (one period of any modulation >= 5 Hz). */
+    static final int FOLLOW_WINDOW_FRAMES = 40;
 
     /**
      * Immutable control snapshot published by the UI. Values are stored as given;
@@ -256,7 +269,20 @@ final class AudioProcessor {
     /** Bin of a locked tone whose lock ran out by time (same tone still present), or -1. */
     private int reprobeBin = -1;
     /** D-6 back-off: consecutive failed deep re-probes of the current tone (reset when it stops). */
-    private int deepFailures;
+    private int reprobeFailures;
+    private boolean lastProbeWasDeep;
+    private long lockSince;
+    /** NIT5: tracked-bin level at the start of the confirmed probe. */
+    private float confirmRefDb;
+    private int pendingStopCause = STOP_NONE;
+    /** Stop verification probe running (relative to probeBase = duck floor at its start). */
+    private boolean verifying;
+    private float probeBase = 1f;
+    private int verifyLag;
+    private int followFrames;
+    private long verifyFrom;
+    private final float[] followRing = new float[FOLLOW_WINDOW_FRAMES];
+    private int followPos;
     private boolean probeDeep;
     /** Duck may ramp UP to duckFloor (RELEASE stage only); otherwise ducking never rises. */
     private boolean duckRampUp;
@@ -498,27 +524,33 @@ final class AudioProcessor {
                     if (lockMisses >= LOCK_MISS_FRAMES) {
                         lockBin = -1; // the tone ended: a later tone is a new first probe
                         reprobeBin = -1;
-                        deepFailures = 0;
+                        reprobeFailures = 0;
                     } else if (clock >= lockUntil) {
                         reprobeBin = lockBin; // same tone still present: re-probe
                         lockBin = -1;
+                    } else if (nearLock && !lastProbeWasDeep && deepEligible(d, bin)) {
+                        // D-9 M1: the tone got loud enough for the deep re-probe: reset the
+                        // back-off to the first (1 s) wait.
+                        // Next wait 1 s; a failure of that deep re-probe then doubles to 2 s.
+                        reprobeFailures = Math.min(reprobeFailures, 1);
+                        lockUntil = Math.min(lockUntil, lockSince + reprobeSamples);
                     }
                 } else if (reprobeBin >= 0 && !(candidate
                         && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE)) {
                     reprobeBin = -1;
-                    deepFailures = 0;
+                    reprobeFailures = 0;
                 }
                 if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)) {
                     boolean reprobe = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE;
-                    if (!reprobe) deepFailures = 0;
+                    if (!reprobe) reprobeFailures = 0;
                     // D-6: the deeper re-probe only for a very loud tone.
-                    float levelDb = d.peakLevelDb();
-                    probeDeep = reprobe && (levelDb >= DEEP_INPUT_MIN_DB
-                            || levelDb + outputOffsetDb(bin) >= DEEP_OUTPUT_MIN_DB);
+                    probeDeep = reprobe && deepEligible(d, bin);
                     reprobeBin = -1;
                     feedbackState = FEEDBACK_PROBE;
                     trackBin = bin;
                     probeDepthDb = probeDeep ? -DUCK_REPROBE_DB : -DUCK_DB;
+                    probeBase = 1f;
+                    verifying = false;
                     // Probe level record: PRE_FRAMES detection frames before, then s = 0 here.
                     for (int back = 1; back <= PRE_FRAMES; back++) {
                         probeLevels[PRE_FRAMES - back] = d.historyLevelDb(back);
@@ -546,6 +578,8 @@ final class AudioProcessor {
                 for (int lag = 1; lag <= maxLagFrames; lag++) {
                     int m = segmentFrames(lag);
                     if (lag + SMEAR_FRAMES + m - 1 != s) continue;
+                    // Stop verification: only the already measured loop delay (+-2 frames).
+                    if (verifying && Math.abs(lag - verifyLag) > VERIFY_LAG_TOLERANCE_FRAMES) continue;
                     float jump = loopJump(lag, lag, m);
                     if (!Float.isNaN(jump) && jump <= -CONFIRM_DROP_DB * (probeDepthDb / -DUCK_DB)
                             && jump >= -(probeDepthDb + DOWN_EXCESS_DB)
@@ -555,7 +589,7 @@ final class AudioProcessor {
                         releaseFrame = s;
                         feedbackState = FEEDBACK_PROBE_RELEASE;
                         float releaseDb = -probeDepthDb * (1f - RELEASE_FRACTION);
-                        setDuckFloor((float) Math.pow(10, releaseDb / 20));
+                        setDuckFloor(probeBase * (float) Math.pow(10, releaseDb / 20));
                         duckRampUp = true;
                         break;
                     }
@@ -592,9 +626,15 @@ final class AudioProcessor {
                         confirmed = true;
                     }
                 }
-                if (confirmed) {
+                if (confirmed && verifying) {
+                    // Second, independent causal probe confirmed: the stop is justified.
+                    duckRampUp = false;
+                    verifying = false;
+                    requestStop(pendingStopCause);
+                } else if (confirmed) {
                     duckRampUp = false;
                     setDuckFloor(probeDeep ? DUCK_REPROBE_GAIN : DUCK_GAIN);
+                    confirmRefDb = probeLevels[PRE_FRAMES];
                     confirm();
                 } else if (s >= releaseFrame + lag + RISE_TOLERANCE_FRAMES + SMEAR_FRAMES + m - 1
                         || clock - probeStart >= probeWindowSamples) {
@@ -602,15 +642,34 @@ final class AudioProcessor {
                 }
                 break;
             }
-            default: // FEEDBACK_CONFIRMED
+            case FEEDBACK_STOP_PENDING: {
+                if (clock < verifyFrom) break;
+                boolean follows = followsDuck(d.binLevelDb(trackBin));
+                if (++followFrames >= FOLLOW_WINDOW_FRAMES) {
+                    if (follows) {
+                        requestStop(pendingStopCause);
+                    } else {
+                        pendingStopCause = STOP_NONE;
+                        probeExternal(); // did not follow the duck: no stop, no count
+                    }
+                }
+                break;
+            }
+            default: { // FEEDBACK_CONFIRMED
+                // NIT5: track whether the tone keeps following the duck (200 ms window).
+                boolean follows = followsDuck(d.binLevelDb(trackBin));
                 // NIT1: only detections of the confirmed tone extend the hold / count for S-a.
                 if (judged && Math.abs(bin - trackBin) <= LOCK_BIN_TOLERANCE) {
                     holdUntil = clock + holdSamples;
                     duckDown = true;
                     // S-a: detected without any gap >= the hold since the confirmation
-                    // (a gap would have ended this state), i.e. the duck never started to
-                    // recover, and still detected 0.5 s + loop allowance later.
-                    if (clock - confirmTime >= persistentStopSamples) requestStop(STOP_PERSISTENT);
+                    // (a gap would have ended this state), still detected 0.5 s + loop
+                    // allowance later, AND (NIT5) for the last 200 ms the tone stayed >= 9 dB
+                    // below its pre-probe level. A wrongly confirmed external tone does not
+                    // follow the duck and can therefore never trigger S-a.
+                    if (clock - confirmTime >= persistentStopSamples && follows) {
+                        startVerification(STOP_PERSISTENT);
+                    }
                 } else if (clock >= holdUntil) {
                     // Hold over: recover (tau 50 ms) towards 1; the gain cap stays. A later
                     // detection starts a new PROBE and, if confirmed, a new event.
@@ -618,6 +677,7 @@ final class AudioProcessor {
                     feedbackState = FEEDBACK_IDLE;
                 }
                 break;
+            }
         }
     }
 
@@ -656,35 +716,89 @@ final class AudioProcessor {
             aMin = Math.min(aMin, ea);
             aMax = Math.max(aMax, ea);
         }
-        if (bMax - bMin > SEGMENT_SPREAD_DB || aMax - aMin > SEGMENT_SPREAD_DB) return Float.NaN;
+        // The stop verification already knows D^ (timing is its coincidence protection) and
+        // must accept a persistent multi-mode howl that beats by +-10 dB: no spread check.
+        if (!verifying && (bMax - bMin > SEGMENT_SPREAD_DB || aMax - aMin > SEGMENT_SPREAD_DB)) {
+            return Float.NaN;
+        }
         return (after - before) / m;
+    }
+
+    /** D-6: input peak >= -6 dBFS or estimated output >= -18 dBFS. */
+    private boolean deepEligible(FeedbackDetector d, int bin) {
+        float levelDb = d.peakLevelDb();
+        return levelDb >= DEEP_INPUT_MIN_DB || levelDb + outputOffsetDb(bin) >= DEEP_OUTPUT_MIN_DB;
     }
 
     /**
      * No causal evidence: external sound. Recover quickly (tau 50 ms), reduce nothing,
-     * count nothing; ignore this tone until it ends, or until the re-probe wait passes
-     * (1 s; D-6 back-off 1 -> 2 -> 4 s after failed deep re-probes of the same tone).
+     * count nothing; ignore this tone until it ends, or until the re-probe wait passes.
+     * D-9 (decided): every failed (re-)probe of the same tone doubles the wait,
+     * 1 -> 2 -> 4 s (cap 4 s); an interruption of the tone resets it.
      */
     private void probeExternal() {
+        if (verifying) {
+            // Stop verification failed: no stop, no count.
+            verifying = false;
+            pendingStopCause = STOP_NONE;
+        }
         feedbackState = FEEDBACK_IDLE;
         duckDown = false;
         duckRampUp = false;
-        if (probeDeep) deepFailures++;
-        long wait = reprobeSamples << Math.min(deepFailures, 30);
+        long wait = reprobeSamples << Math.min(reprobeFailures, 30);
+        reprobeFailures++;
+        lastProbeWasDeep = probeDeep;
         lockBin = trackBin;
+        lockSince = clock;
         lockUntil = clock + Math.min(wait, Math.round(REPROBE_MAX_SECONDS * (double) sampleRate));
         lockMisses = 0;
         externalCount++;
     }
 
+    /**
+     * S-a verification (v0.4): the tone already followed the duck for 200 ms; before
+     * stopping, run one more two-stage
+     * causal probe RELATIVE to the current duck (-12 -> -24 dB, partial reopen to -18 dB,
+     * rise required exactly D^ later). Only if it also confirms is the stop requested;
+     * otherwise it is cancelled as external (no stop, no count). An external sound would
+     * have to pass two independent causal probes by coincidence.
+     */
+    private void startVerification(int cause) {
+        pendingStopCause = cause;
+        verifying = true;
+        verifyLag = (int) loopDelay;
+        probeBase = Math.max(duckFloor, 1e-4f);
+        probeDeep = false;
+        probeDepthDb = -DUCK_DB;
+        feedbackState = FEEDBACK_PROBE;
+        float level = detector.binLevelDb(trackBin);
+        for (int i = 0; i <= PRE_FRAMES; i++) probeLevels[i] = level;
+        probeFrames = 1;
+        probeStart = clock;
+        duckRampUp = false;
+        setDuckFloor(probeBase * DUCK_GAIN);
+        duckDown = true;
+    }
+
     /** Confirmed feedback: count, check S-b / S-c, else cap the makeup gain 6 dB lower. */
     private void confirm() {
+        int stop = STOP_NONE;
         if (confirmOlder >= 0 && clock - confirmOlder <= repeatWindowSamples) {
-            requestStop(STOP_REPEATED);
-            return;
+            stop = STOP_REPEATED;
+        } else if (gainTargetDb <= 1e-3f) {
+            stop = STOP_GAIN_ZERO;
         }
-        if (gainTargetDb <= 1e-3f) {
-            requestStop(STOP_GAIN_ZERO);
+        if (stop != STOP_NONE) {
+            // S-b / S-c: the residual howl may be too weak for a second probe (it dies
+            // under a deeper duck), so verify that the tone FOLLOWS the re-applied duck:
+            // from one loop delay later, >= 9 dB below its pre-probe level for 200 ms.
+            pendingStopCause = stop;
+            feedbackState = FEEDBACK_STOP_PENDING;
+            followFrames = 0;
+            for (int i = 0; i < FOLLOW_WINDOW_FRAMES; i++) followRing[i] = Float.MAX_VALUE;
+            followPos = 0;
+            verifyFrom = clock + (loopDelay + SMEAR_FRAMES) * (long) detector.hop;
+            duckDown = true;
             return;
         }
         confirmOlder = confirmNewer;
@@ -699,6 +813,21 @@ final class AudioProcessor {
         confirmTime = clock;
         holdUntil = clock + holdSamples;
         duckDown = true;
+        for (int i = 0; i < FOLLOW_WINDOW_FRAMES; i++) followRing[i] = Float.MAX_VALUE;
+        followPos = 0;
+    }
+
+    /**
+     * Records the tracked level into the follow window; returns true when the whole
+     * window (FOLLOW_WINDOW_FRAMES, 200 ms) is at least DUCK depth - FOLLOW_MARGIN_DB
+     * below the pre-probe level, i.e. the tone persistently follows the duck.
+     */
+    private boolean followsDuck(float level) {
+        followRing[followPos] = level;
+        followPos = (followPos + 1) % FOLLOW_WINDOW_FRAMES;
+        float max = -Float.MAX_VALUE;
+        for (int i = 0; i < FOLLOW_WINDOW_FRAMES; i++) max = Math.max(max, followRing[i]);
+        return max <= confirmRefDb - (-DUCK_DB - FOLLOW_MARGIN_DB);
     }
 
     /** Latches the stop request; the duck then ramps to 0 (only ever quieter). */
