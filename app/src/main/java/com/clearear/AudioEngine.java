@@ -203,6 +203,12 @@ final class AudioEngine {
             if (!correctRoute() || !correctMic()) throw new IllegalStateException("音訊路由已變更。");
             main.post(listener::onStarted);
             AudioProcessor processor = new AudioProcessor(RATE);
+            // Backlog #13: processed audio starts here, only after both routes were
+            // confirmed, so the 0.75 s fade-in starts from 0 here. A route loss in the
+            // loop below throws and ends this run (a new start builds a new engine and
+            // processor). Any future path that re-confirms routes within the same run
+            // must call startFadeIn() again before writing processed audio.
+            processor.startFadeIn();
             short[] samples = new short[FRAMES];
             short[] stereo = new short[FRAMES * OUT_CHANNELS];
             while (running) {

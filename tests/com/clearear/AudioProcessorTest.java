@@ -54,6 +54,17 @@ public final class AudioProcessorTest {
         testStereoBalanceAttenuatesOneSide();
         testStereoInterleavingAndBounds();
         testStereoWorstCaseStaysUnderMonoAndCeiling();
+        testSmoothingConstants();
+        testFadeInStartsAtZeroRisesAndReachesOne();
+        testFadeInOutputNeverLouderThanSteadyState();
+        testFadeInRestarts();
+        testGainRiseIsSmoothAndNeverOvershoots();
+        testGainFallIsFast();
+        testConservativeOnCapsSmoothedGainImmediately();
+        testBalanceJumpIsSmooth();
+        testEqJumpIsSmooth();
+        testSmoothingStaysBetweenPreviousAndTargetUnderRandomJumps();
+        testExtremeControlsWithFadeAndSmoothingStayUnderCeiling();
         testInvalidSession();
         testUnsupported();
         testAvailabilityThrows();
@@ -342,12 +353,35 @@ public final class AudioProcessorTest {
         return Math.pow(10, AudioProcessor.effectiveStereoTrimDb(AudioProcessor.STEREO_TRIM_DB) / 20.0);
     }
 
+    /**
+     * Steady-state stereo output: the processor first runs FADE_IN_SECONDS of exact
+     * digital silence with the same snapshot, so the fade-in has completed. Zero input
+     * keeps every filter state and the compressor envelope at exactly 0, so the result
+     * is bit-identical to a fresh processor without fade-in (backlog #13). The fade
+     * itself is covered by the dedicated fade-in tests.
+     */
     private static short[] processStereo(short[] input, AudioProcessor.Controls controls) {
         short[] mono = input.clone();
         short[] stereo = new short[mono.length * 2];
-        new AudioProcessor(RATE).processStereo(mono, mono.length, controls, stereo);
+        AudioProcessor processor = warmedUpStereo(controls);
+        processor.processStereo(mono, mono.length, controls, stereo);
         require(Arrays.equals(mono, input), "processStereo must not modify its mono input");
         return stereo;
+    }
+
+    private static AudioProcessor warmedUpStereo(AudioProcessor.Controls controls) {
+        AudioProcessor processor = new AudioProcessor(RATE);
+        int frames = fadeSamples();
+        short[] silence = new short[frames];
+        short[] out = new short[frames * 2];
+        processor.processStereo(silence, frames, controls, out);
+        for (short s : out) require(s == 0, "silence must stay silent during the fade-in");
+        require(processor.fadeGain() == 1f, "fade-in must be complete after FADE_IN_SECONDS");
+        return processor;
+    }
+
+    private static int fadeSamples() {
+        return Math.round(AudioProcessor.FADE_IN_SECONDS * RATE);
     }
 
     private static short[] processMono(short[] input, AudioProcessor.Controls controls) {
@@ -478,6 +512,371 @@ public final class AudioProcessorTest {
                     }
                 }
             }
+        }
+    }
+
+    // ---- Backlog #13 step 2: fade-in and control smoothing ----
+
+    private static final double TRIM = Math.pow(10, AudioProcessor.STEREO_TRIM_DB / 20.0);
+
+    private static void testSmoothingConstants() {
+        require(AudioProcessor.FADE_IN_SECONDS == 0.75f, "fade-in must be 0.75 s");
+        require(AudioProcessor.SMOOTH_RISE_SECONDS == 0.050f, "rise tau must be 50 ms");
+        require(AudioProcessor.SMOOTH_FALL_SECONDS == 0.010f, "fall tau must be 10 ms");
+        require(fadeSamples() == 36000, "fade-in must be 36000 samples at 48 kHz");
+    }
+
+    /** Processes one mono sample into one stereo frame, returning the frame buffer. */
+    private static short[] stepStereo(AudioProcessor p, short sample, AudioProcessor.Controls c,
+            short[] mono1, short[] frame) {
+        mono1[0] = sample;
+        p.processStereo(mono1, 1, c, frame);
+        return frame;
+    }
+
+    private static void testFadeInStartsAtZeroRisesAndReachesOne() {
+        AudioProcessor p = new AudioProcessor(RATE);
+        require(p.fadeGain() == 0f, "fade-in must start at exactly 0");
+        AudioProcessor.Controls c = new AudioProcessor.Controls(12, 12, 12, 18, false, false, 0);
+        int n = fadeSamples();
+        short[] mono1 = new short[1];
+        short[] frame = new short[2];
+        float prev = 0f;
+        for (int i = 0; i < n + 4800; i++) {
+            float fade = p.fadeGain();
+            require(fade >= 0f && fade <= 1f, "fade-in out of [0, 1] at " + i + ": " + fade);
+            require(fade >= prev, "fade-in must be non-decreasing at " + i);
+            // The last few samples may round to 1.0f (true value 1 - 1e-8); 1 ms before must not.
+            if (i < n - 48) require(fade < 1f, "fade-in reached 1 too early at " + i);
+            if (i >= n) require(fade == 1f, "fade-in must be exactly 1 from 0.75 s on (sample " + i + ")");
+            if (i == n / 2) require(Math.abs(fade - 0.5f) < 1e-4f, "raised cosine must be 0.5 at mid-point");
+            short s = i % 2 == 0 ? Short.MAX_VALUE : Short.MIN_VALUE;
+            stepStereo(p, s, c, mono1, frame);
+            if (i == 0) require(frame[0] == 0 && frame[1] == 0, "first faded frame must be silent");
+            require(Math.abs((int) frame[0]) <= 8192 && Math.abs((int) frame[1]) <= 8192,
+                    "hard ceiling exceeded during fade-in");
+            prev = fade;
+        }
+    }
+
+    /** Faded output is never louder than the steady-state output and equals it after 0.75 s. */
+    private static void testFadeInOutputNeverLouderThanSteadyState() {
+        AudioProcessor.Controls c = new AudioProcessor.Controls(0, 0, 4, 6, false, true, 3);
+        short[] input = sine(1000, 0.3, RATE * 3 / 2);
+        for (int i = 0; i < input.length; i++) input[i] += (short) Math.round(900 * Math.sin(i * 0.37));
+        short[] faded = new short[input.length * 2];
+        new AudioProcessor(RATE).processStereo(input.clone(), input.length, c, faded);
+        short[] steady = processStereo(input, c);
+        int n = fadeSamples();
+        for (int i = 0; i < faded.length; i++) {
+            require(Math.abs((int) faded[i]) <= Math.abs((int) steady[i]),
+                    "fade-in output louder than steady state at " + i);
+            require(Math.abs((int) faded[i]) <= 8192, "hard ceiling exceeded during fade-in");
+            if (i / 2 >= n) require(faded[i] == steady[i], "after 0.75 s output must equal steady state at " + i);
+        }
+        require(faded[0] == 0 && faded[1] == 0, "faded output must start at 0");
+        // 0.1 s in: raised cosine = 0.5 * (1 - cos(pi * 4800 / 36000)) = 0.0432.
+        double early = 0, full = 0;
+        for (int i = 4800; i < 4848; i++) {
+            early = Math.max(early, Math.abs((int) faded[2 * i]));
+            full = Math.max(full, Math.abs((int) steady[2 * i]));
+        }
+        require(full > 1000 && early < full * 0.06, "output at 0.1 s must still be heavily faded");
+    }
+
+    private static void testFadeInRestarts() {
+        AudioProcessor.Controls c = new AudioProcessor.Controls(0, 0, 0, 6, false, true, 0);
+        AudioProcessor p = warmedUpStereo(c);
+        short[] loud = sine(1000, 0.5, RATE);
+        short[] out = new short[loud.length * 2];
+        p.processStereo(loud, loud.length, c, out);
+        require(p.fadeGain() == 1f, "fade-in must stay complete while running");
+        for (int round = 0; round < 2; round++) {
+            p.startFadeIn();
+            require(p.fadeGain() == 0f, "startFadeIn must reset the fade to 0 (round " + round + ")");
+            short[] square = new short[RATE];
+            for (int i = 0; i < square.length; i++) square[i] = i % 2 == 0 ? Short.MAX_VALUE : Short.MIN_VALUE;
+            short[] restarted = new short[square.length * 2];
+            p.processStereo(square, fadeSamples() / 2, c, restarted);
+            require(restarted[0] == 0 && restarted[1] == 0, "restarted output must begin silent");
+            require(Math.abs(p.fadeGain() - 0.5f) < 1e-4f, "restarted fade must be 0.5 after 0.375 s");
+            p.processStereo(square, fadeSamples() - fadeSamples() / 2, c, restarted);
+            require(p.fadeGain() == 1f, "restarted fade must reach 1 after 0.75 s");
+            for (short s : restarted) require(Math.abs((int) s) <= 8192, "hard ceiling exceeded after restart");
+        }
+    }
+
+    private static void testGainRiseIsSmoothAndNeverOvershoots() {
+        AudioProcessor.Controls c0 = new AudioProcessor.Controls(0, 0, 0, 0, false, true, 0);
+        AudioProcessor.Controls c12 = new AudioProcessor.Controls(0, 0, 0, 12, false, true, 0);
+        AudioProcessor p = warmedUpStereo(c0);
+        short[] input = sine(1000, 0.01, RATE * 2); // 0.04 FS after +12 dB: below the compressor
+        int pre = RATE / 5;
+        short[] out = new short[input.length * 2];
+        p.processStereo(input, pre, c0, out);
+        require(p.smoothedGain() == 1f, "gain 0 dB must be applied as 1");
+        double prePeak = 0;
+        for (int i = pre - 48; i < pre; i++) prePeak = Math.max(prePeak, Math.abs((int) out[2 * i]));
+        float target = (float) Math.pow(10, 12f / 20);
+        short[] mono1 = new short[1];
+        short[] frame = new short[2];
+        float prev = p.smoothedGain();
+        double firstMsPeak = 0;
+        for (int k = 0; k < RATE; k++) {
+            stepStereo(p, input[pre + k], c12, mono1, frame);
+            float g = p.smoothedGain();
+            require(g >= prev && g <= Math.max(prev, target), "gain rise must be monotone without overshoot at " + k);
+            require(g <= target, "gain must never exceed its 12 dB target");
+            if (k == 0) require(g < 1.01f, "gain must not jump on the first sample (" + g + ")");
+            if (k < 48) firstMsPeak = Math.max(firstMsPeak, Math.abs((int) frame[0]));
+            if (k == 2399) {
+                double expected = 1 + (target - 1) * (1 - Math.exp(-1));
+                requireRatio(g, expected, 0.01, "gain after 50 ms must have covered 63% (tau 50 ms)");
+            }
+            prev = g;
+        }
+        require(p.smoothedGain() == target, "gain must reach the target exactly within 1 s");
+        // Unsmoothed, the first millisecond would be 3.98x the previous peak.
+        require(prePeak > 50 && firstMsPeak <= prePeak * 1.08,
+                "first ms after a +12 dB step must stay near the old level (" + firstMsPeak + " vs " + prePeak + ")");
+    }
+
+    private static void testGainFallIsFast() {
+        AudioProcessor.Controls c0 = new AudioProcessor.Controls(0, 0, 0, 0, false, true, 0);
+        AudioProcessor.Controls c12 = new AudioProcessor.Controls(0, 0, 0, 12, false, true, 0);
+        AudioProcessor p = warmedUpStereo(c12);
+        short[] input = sine(1000, SMALL, RATE);
+        short[] out = new short[input.length * 2];
+        p.processStereo(input, RATE / 5, c12, out);
+        float start = p.smoothedGain();
+        require(start == (float) Math.pow(10, 12f / 20), "gain 12 dB must be applied");
+        short[] mono1 = new short[1];
+        short[] frame = new short[2];
+        float prev = start;
+        for (int k = 0; k < RATE / 2; k++) {
+            stepStereo(p, input[k], c0, mono1, frame);
+            float g = p.smoothedGain();
+            require(g <= prev && g >= 1f, "gain fall must be monotone without undershoot at " + k);
+            if (k == 479) {
+                double expected = 1 + (start - 1) * Math.exp(-1);
+                requireRatio(g, expected, 0.01, "gain after 10 ms must have covered 63% (tau 10 ms)");
+            }
+            if (k == 2399) require(g < 1 + (start - 1) * 0.01, "gain must be within 1% of the drop after 50 ms");
+            prev = g;
+        }
+        require(p.smoothedGain() == 1f, "gain must reach 0 dB exactly within 0.5 s");
+    }
+
+    private static void testConservativeOnCapsSmoothedGainImmediately() {
+        AudioProcessor.Controls normal18 = new AudioProcessor.Controls(0, 0, 0, 18, false, false, 0);
+        AudioProcessor.Controls conservative18 = new AudioProcessor.Controls(0, 0, 0, 18, false, true, 0);
+        AudioProcessor p = warmedUpStereo(normal18);
+        require(p.smoothedGain() == (float) Math.pow(10, 18f / 20), "gain 18 dB must be applied in normal mode");
+        float cap = (float) Math.pow(10, 12f / 20);
+        short[] mono1 = new short[1];
+        short[] frame = new short[2];
+        for (int k = 0; k < RATE / 10; k++) {
+            stepStereo(p, (short) 1000, conservative18, mono1, frame);
+            require(p.smoothedGain() <= cap, "smoothed gain exceeded the conservative cap at " + k);
+        }
+    }
+
+    private static void testBalanceJumpIsSmooth() {
+        AudioProcessor.Controls center = new AudioProcessor.Controls(0, 0, 0, 0, false, true, 0);
+        AudioProcessor.Controls right12 = new AudioProcessor.Controls(0, 0, 0, 0, false, true, 12);
+        AudioProcessor.Controls left12 = new AudioProcessor.Controls(0, 0, 0, 0, false, true, -12);
+        AudioProcessor p = warmedUpStereo(center);
+        float trim = (float) TRIM;
+        float low = (float) Math.pow(10, (AudioProcessor.STEREO_TRIM_DB - 12) / 20);
+        require(Math.abs(p.smoothedLeftGain() - trim) < 1e-6f && p.smoothedRightGain() == p.smoothedLeftGain(),
+                "centered balance must apply trim to both channels");
+        short[] mono1 = new short[1];
+        short[] frame = new short[2];
+        // 0 -> +12: left falls fast (tau 10 ms), right unchanged.
+        float prevL = p.smoothedLeftGain();
+        float right = p.smoothedRightGain();
+        for (int k = 0; k < RATE / 2; k++) {
+            stepStereo(p, (short) 500, right12, mono1, frame);
+            float l = p.smoothedLeftGain();
+            require(l <= prevL && l >= low, "left must fall monotonically to its target at " + k);
+            require(p.smoothedRightGain() == right, "right must stay unchanged when attenuating the left");
+            if (k == 0) require(l > prevL - 0.01f, "left must not jump on the first sample");
+            if (k == 479) {
+                requireRatio(l, low + (trim - low) * Math.exp(-1), 0.01, "left after 10 ms (tau 10 ms)");
+            }
+            prevL = l;
+        }
+        require(Math.abs(p.smoothedLeftGain() - low) < 1e-6f, "left must reach -15 dB");
+        // +12 -> -12: left rises slowly (tau 50 ms) back to trim, right falls fast.
+        float l0 = p.smoothedLeftGain();
+        float prevR = p.smoothedRightGain();
+        prevL = l0;
+        for (int k = 0; k < RATE; k++) {
+            stepStereo(p, (short) 500, left12, mono1, frame);
+            float l = p.smoothedLeftGain();
+            float r = p.smoothedRightGain();
+            require(l >= prevL && l <= trim, "left must rise monotonically without overshoot at " + k);
+            require(r <= prevR && r >= low * 0.999999f, "right must fall monotonically to its target at " + k);
+            require(l <= 1f && r <= 1f && l > 0f && r > 0f, "channel gains must stay in (0, 1]");
+            if (k == 2399) requireRatio(l, trim - (trim - l0) * Math.exp(-1), 0.01, "left after 50 ms (tau 50 ms)");
+            if (k == 479) requireRatio(r, low + (trim - low) * Math.exp(-1), 0.01, "right after 10 ms (tau 10 ms)");
+            prevL = l;
+            prevR = r;
+        }
+        require(Math.abs(p.smoothedLeftGain() - trim) < 1e-6f, "left must reach trim");
+        require(Math.abs(p.smoothedRightGain() - low) < 1e-6f, "right must reach -15 dB");
+    }
+
+    private static void testEqJumpIsSmooth() {
+        AudioProcessor.Controls flat = new AudioProcessor.Controls(0, 0, 0, 0, false, true, 0);
+        AudioProcessor.Controls boost = new AudioProcessor.Controls(0, 0, 12, 0, false, true, 0);
+        AudioProcessor.Controls cut = new AudioProcessor.Controls(0, 0, -12, 0, false, true, 0);
+        AudioProcessor p = warmedUpStereo(flat);
+        short[] input = sine(4000, SMALL, RATE * 3);
+        int pre = RATE / 5;
+        short[] out = new short[input.length * 2];
+        p.processStereo(input, pre, flat, out);
+        double prePeak = 0;
+        for (int i = pre - 48; i < pre; i++) prePeak = Math.max(prePeak, Math.abs((int) out[2 * i]));
+        short[] mono1 = new short[1];
+        short[] frame = new short[2];
+        float prev = p.smoothedEqDb(2);
+        require(prev == 0f, "flat EQ must start at 0 dB");
+        double firstMsPeak = 0;
+        int index = pre;
+        for (int k = 0; k < RATE; k++, index++) {
+            stepStereo(p, input[index], boost, mono1, frame);
+            float db = p.smoothedEqDb(2);
+            require(db >= prev && db <= 12f, "EQ rise must be monotone without overshoot at " + k);
+            require(p.smoothedEqDb(0) == 0f && p.smoothedEqDb(1) == 0f, "untouched EQ bands must stay at 0 dB");
+            if (k == 31) require(db < 0.2f, "EQ must not jump on the first update (" + db + " dB)");
+            if (k < 48) firstMsPeak = Math.max(firstMsPeak, Math.abs((int) frame[0]));
+            if (k == 2399) {
+                require(Math.abs(db - 12 * (1 - Math.exp(-1))) < 0.3, "EQ after 50 ms (tau 50 ms): " + db);
+            }
+            prev = db;
+        }
+        require(p.smoothedEqDb(2) == 12f, "EQ must reach +12 dB exactly within 1 s");
+        require(prePeak > 30 && firstMsPeak <= prePeak * 1.1,
+                "first ms after a +12 dB EQ step must stay near the old level (" + firstMsPeak + " vs " + prePeak + ")");
+        for (int k = 0; k < RATE / 2; k++, index++) {
+            stepStereo(p, input[index], cut, mono1, frame);
+            float db = p.smoothedEqDb(2);
+            require(db <= prev && db >= -12f, "EQ fall must be monotone without undershoot at " + k);
+            if (k == 479) require(Math.abs(db - (-12 + 24 * Math.exp(-1))) < 0.6, "EQ after 10 ms (tau 10 ms): " + db);
+            prev = db;
+        }
+        require(p.smoothedEqDb(2) == -12f, "EQ must reach -12 dB exactly within 0.5 s");
+    }
+
+    private static float expectedGainTarget(AudioProcessor.Controls c) {
+        float db = c.gainDb;
+        if (Float.isNaN(db) || Float.isInfinite(db)) db = 0f;
+        float cap = c.conservative ? 12f : 18f;
+        return (float) Math.pow(10, Math.max(0f, Math.min(cap, db)) / 20);
+    }
+
+    private static float expectedChannelTarget(AudioProcessor.Controls c, boolean left) {
+        float b = c.balanceDb;
+        if (Float.isNaN(b) || Float.isInfinite(b)) b = 0f;
+        b = Math.max(-12f, Math.min(12f, b));
+        float db = AudioProcessor.STEREO_TRIM_DB - Math.max(left ? b : -b, 0f);
+        return Math.min(1f, (float) Math.pow(10, db / 20));
+    }
+
+    private static float expectedEq(float db) {
+        if (Float.isNaN(db) || Float.isInfinite(db)) return 0f;
+        return Math.max(-12f, Math.min(12f, db));
+    }
+
+    private static boolean between(float value, float a, float b, float tolerance) {
+        return value >= Math.min(a, b) - tolerance && value <= Math.max(a, b) + tolerance;
+    }
+
+    /**
+     * Random control jumps every few ms: each smoothed value must stay between its
+     * previous value and the current target, gain within the current cap, L/R in (0, 1]
+     * and EQ within +-12 dB; output always within the hard ceiling.
+     */
+    private static void testSmoothingStaysBetweenPreviousAndTargetUnderRandomJumps() {
+        java.util.Random random = new java.util.Random(20261223L);
+        AudioProcessor p = new AudioProcessor(RATE);
+        short[] mono1 = new short[1];
+        short[] frame = new short[2];
+        AudioProcessor.Controls c = new AudioProcessor.Controls(0, 0, 0, 0);
+        stepStereo(p, (short) 0, c, mono1, frame);
+        float[] values = {-40, -15, -12, -6, 0, 3, 6, 12, 13, 18, 25, 40, Float.NaN,
+            Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY};
+        final float eps = 1e-5f;
+        for (int block = 0; block < 300; block++) {
+            c = new AudioProcessor.Controls(values[random.nextInt(values.length)],
+                    values[random.nextInt(values.length)], values[random.nextInt(values.length)],
+                    values[random.nextInt(values.length)], false, random.nextBoolean(),
+                    values[random.nextInt(values.length)]);
+            float gainTarget = expectedGainTarget(c);
+            float gainCap = (float) Math.pow(10, (c.conservative ? 12f : 18f) / 20);
+            float leftTarget = expectedChannelTarget(c, true);
+            float rightTarget = expectedChannelTarget(c, false);
+            float[] eqTarget = {expectedEq(c.lowDb), expectedEq(c.midDb), expectedEq(c.highDb)};
+            int length = 1 + random.nextInt(480);
+            for (int k = 0; k < length; k++) {
+                float g0 = p.smoothedGain();
+                float l0 = p.smoothedLeftGain();
+                float r0 = p.smoothedRightGain();
+                float[] e0 = {p.smoothedEqDb(0), p.smoothedEqDb(1), p.smoothedEqDb(2)};
+                short s = (short) (random.nextInt(65536) - 32768);
+                stepStereo(p, s, c, mono1, frame);
+                float g = p.smoothedGain();
+                require(g <= gainCap * (1 + eps), "smoothed gain above the current cap");
+                require(g <= Math.max(Math.min(g0, gainCap), gainTarget) * (1 + eps) && g >= 1f - eps,
+                        "smoothed gain overshoot (" + g + ", previous " + g0 + ", target " + gainTarget + ")");
+                require(between(p.smoothedLeftGain(), l0, leftTarget, eps)
+                                && between(p.smoothedRightGain(), r0, rightTarget, eps),
+                        "channel gain left its [previous, target] range");
+                require(p.smoothedLeftGain() > 0f && p.smoothedLeftGain() <= 1f
+                                && p.smoothedRightGain() > 0f && p.smoothedRightGain() <= 1f,
+                        "channel gain out of (0, 1]");
+                for (int band = 0; band < 3; band++) {
+                    float db = p.smoothedEqDb(band);
+                    require(db >= -12f && db <= 12f && between(db, e0[band], eqTarget[band], eps),
+                            "EQ band " + band + " left its [previous, target] range");
+                }
+                require(!Float.isNaN(g) && !Float.isNaN(p.smoothedLeftGain()), "smoothing produced NaN");
+                require(Math.abs((int) frame[0]) <= 8192 && Math.abs((int) frame[1]) <= 8192,
+                        "hard ceiling exceeded under random control jumps");
+            }
+        }
+    }
+
+    /** Red line under fade-in and smoothing: extreme jumps, restarts, both paths <= 8192. */
+    private static void testExtremeControlsWithFadeAndSmoothingStayUnderCeiling() {
+        float max = Float.MAX_VALUE;
+        AudioProcessor.Controls[] cycle = {
+            new AudioProcessor.Controls(12, 12, 12, 18, false, false, 0),
+            new AudioProcessor.Controls(30, 30, 30, 40, false, false, max),
+            new AudioProcessor.Controls(-30, -30, -30, 0, false, true, -max),
+            new AudioProcessor.Controls(30, 30, 30, 40, true, false, -12),
+            new AudioProcessor.Controls(Float.NaN, Float.NaN, Float.NaN, Float.NaN, false, false, Float.NaN),
+            new AudioProcessor.Controls(max, max, max, max, false, false, 12),
+            new AudioProcessor.Controls(12, 12, 12, 18, false, true, 6),
+        };
+        short[] square = new short[240];
+        for (int i = 0; i < square.length; i++) square[i] = i % 2 == 0 ? Short.MAX_VALUE : Short.MIN_VALUE;
+        short[][] signals = {square, sine(250, 1.0, 240), sine(1000, 1.0, 240), sine(4000, 1.0, 240)};
+        AudioProcessor stereoPath = new AudioProcessor(RATE);
+        AudioProcessor monoPath = new AudioProcessor(RATE);
+        short[] stereo = new short[480];
+        short[] mono = new short[240];
+        int blocks = RATE * 3 / 240;
+        for (int block = 0; block < blocks; block++) {
+            if (block == blocks / 2) stereoPath.startFadeIn();
+            AudioProcessor.Controls c = cycle[(block / 3) % cycle.length];
+            short[] input = signals[block % signals.length];
+            stereoPath.processStereo(input, input.length, c, stereo);
+            for (short s : stereo) require(Math.abs((int) s) <= 8192, "stereo hard ceiling exceeded (block " + block + ")");
+            System.arraycopy(input, 0, mono, 0, mono.length);
+            monoPath.process(mono, mono.length, c);
+            for (short s : mono) require(Math.abs((int) s) <= 8192, "mono hard ceiling exceeded (block " + block + ")");
         }
     }
 
