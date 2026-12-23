@@ -147,12 +147,40 @@ final class AudioCleanup {
      * (and the original text is logged where the failure is caught). Only the additional
      * messages remain, or {@code null} if there are none. Otherwise the result is
      * unchanged from the historical concatenation.
+     *
+     * <p>Each sentence (text ending in "。", joined by a single space) appears at most
+     * once, keeping its first position. The same failure can legitimately be recorded
+     * twice: stop() folds a pause/flush failure into the stop reason, and the final
+     * releaseOutput() pauses/flushes the same track again and records it into the
+     * cleanup message. Only the text is de-duplicated; no cleanup step is skipped and
+     * the fatal flag is unaffected.
      */
     static String stopMessage(String runFailure, boolean noiseSuppressorSetupFailed,
             String cleanupMessage, boolean fatal, String stopReason) {
-        String message = append(noiseSuppressorSetupFailed ? null : runFailure, cleanupMessage);
-        if (fatal) message = append(message, FATAL_CLEANUP);
-        return append(message, stopReason);
+        String message = appendDistinct(null, noiseSuppressorSetupFailed ? null : runFailure);
+        message = appendDistinct(message, cleanupMessage);
+        if (fatal) message = appendDistinct(message, FATAL_CLEANUP);
+        return appendDistinct(message, stopReason);
+    }
+
+    /** Sentence boundary used by {@link #append}-joined messages: a space after "。". */
+    private static final String SENTENCE_BREAK = "(?<=。) ";
+
+    /** Appends each sentence of {@code addition} that {@code current} does not contain yet. */
+    private static String appendDistinct(String current, String addition) {
+        if (addition == null) return current;
+        for (String sentence : addition.split(SENTENCE_BREAK)) {
+            if (!containsSentence(current, sentence)) current = append(current, sentence);
+        }
+        return current;
+    }
+
+    private static boolean containsSentence(String text, String sentence) {
+        if (text == null) return false;
+        for (String existing : text.split(SENTENCE_BREAK)) {
+            if (existing.equals(sentence)) return true;
+        }
+        return false;
     }
 
     static String append(String current, String message) {

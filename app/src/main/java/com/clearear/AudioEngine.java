@@ -385,7 +385,9 @@ final class AudioEngine {
      * Any thread. Stops the loop and pauses + flushes the output under trackLock.
      * An Error from pause/flush is recorded (message + {@link #stopFatal}) and then
      * rethrown to the caller unchanged; the audio thread's finally still releases
-     * everything and posts onStopped, which reports the fatal cleanup.
+     * everything and posts onStopped, which reports the fatal cleanup. The final
+     * releaseOutput() pauses/flushes the same track again and may record the same
+     * sentence; AudioCleanup.stopMessage() reports each sentence only once.
      */
     void stop(String reason) {
         synchronized (trackLock) {

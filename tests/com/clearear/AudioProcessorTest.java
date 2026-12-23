@@ -91,6 +91,9 @@ public final class AudioProcessorTest {
         testReleaseOutputAfterPauseError();
         testStopMessageWithoutSetupFailureUnchanged();
         testStopMessageDropsSetupFailureSentence();
+        testStopMessageDeduplicatesRepeatedPauseFailure();
+        testStopMessageDeduplicatesRepeatedFlushFailure();
+        testStopMessageKeepsDistinctSentences();
         System.out.println("AudioProcessor tests passed");
     }
 
@@ -1427,6 +1430,121 @@ public final class AudioProcessorTest {
         require(!extra.contains("NoiseSuppressor"), "setup failure sentence must not reach the reason");
         require(AudioCleanup.FATAL_CLEANUP.equals(AudioCleanup.stopMessage(setup, true, null, true, null)),
                 "fatal cleanup must still be reported on setup failure");
+    }
+
+    private static int occurrences(String text, String sentence) {
+        int count = 0;
+        for (int at = text.indexOf(sentence); at >= 0; at = text.indexOf(sentence, at + 1)) count++;
+        return count;
+    }
+
+    /**
+     * Mirrors AudioEngine: stop(reason) pauses/flushes under trackLock and folds its
+     * failures into stopReason; the audio thread's finally then runs releaseOutput()
+     * on the same track and records the same failure again. The reported reason must
+     * contain each sentence once, while every pause/flush call still happens.
+     */
+    private static void testStopMessageDeduplicatesRepeatedPauseFailure() {
+        String disconnected = "耳機已斷線，已停止播放。";
+        Error pauseError = new AssertionError("pause died");
+        StringBuilder order = new StringBuilder();
+        AudioCleanup.Output output = recordingOutput(order, 'P', pauseError);
+
+        AudioCleanup.Failures stopFailures = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        boolean stopThrew = false;
+        try {
+            AudioCleanup.pauseAndFlush(stopFailures, output);
+        } catch (AssertionError e) {
+            stopThrew = e == pauseError;
+        }
+        String stopReason = AudioCleanup.append(disconnected, stopFailures.message());
+        boolean stopFatal = stopFailures.fatal();
+
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        boolean releaseThrew = false;
+        try {
+            AudioCleanup.releaseOutput(cleanup, output);
+        } catch (AssertionError e) {
+            releaseThrew = e == pauseError;
+        }
+        require(stopThrew && releaseThrew, "pause Error must still propagate from both stop and release");
+        require("PFPF".contentEquals(order),
+                "de-duplication must not remove any pause/flush call or change their order");
+        require(stopFatal && cleanup.fatal(), "both pause Errors must still be fatal");
+        require(AudioCleanup.PAUSE_FAILED.equals(cleanup.message()),
+                "the cleanup record itself is unchanged (only the report is de-duplicated)");
+
+        String reason = AudioCleanup.stopMessage(null, false, cleanup.message(),
+                cleanup.fatal() || stopFatal, stopReason);
+        require(occurrences(reason, AudioCleanup.PAUSE_FAILED) == 1,
+                "pause failure must be reported exactly once: " + reason);
+        require(occurrences(reason, AudioCleanup.FATAL_CLEANUP) == 1, "fatal notice must appear once");
+        require(occurrences(reason, disconnected) == 1, "the stop reason must still be reported");
+        require((AudioCleanup.PAUSE_FAILED + " " + AudioCleanup.FATAL_CLEANUP + " " + disconnected)
+                        .equals(reason),
+                "first occurrence keeps its place: cleanup -> fatal -> stop reason");
+    }
+
+    private static void testStopMessageDeduplicatesRepeatedFlushFailure() {
+        // Pause and flush both throw RuntimeExceptions: non-fatal, every step still runs.
+        String routeChanged = "音訊輸出路由已變更，已停止播放。";
+        RuntimeException failure = new IllegalStateException("dead track");
+        StringBuilder order = new StringBuilder();
+        AudioCleanup.Output output = new AudioCleanup.Output() {
+            @Override public void pause() {
+                order.append('P');
+                throw failure;
+            }
+
+            @Override public void flush() {
+                order.append('F');
+                throw failure;
+            }
+
+            @Override public void removeRoutingListener() {
+                order.append('D');
+            }
+
+            @Override public void release() {
+                order.append('R');
+            }
+        };
+        AudioCleanup.Failures stopFailures = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        AudioCleanup.pauseAndFlush(stopFailures, output);
+        String stopReason = AudioCleanup.append(routeChanged, stopFailures.message());
+        // A second stop(null) (e.g. from the audio thread's finally) repeats the record.
+        AudioCleanup.Failures secondStop = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        AudioCleanup.pauseAndFlush(secondStop, output);
+        stopReason = AudioCleanup.append(stopReason, secondStop.message());
+        AudioCleanup.Failures cleanup = new AudioCleanup.Failures(AudioCleanup.SILENT);
+        AudioCleanup.releaseOutput(cleanup, output);
+
+        require("PFPFPFDR".contentEquals(order), "every pause/flush/detach/release call must still run in order");
+        require(!stopFailures.fatal() && !secondStop.fatal() && !cleanup.fatal(),
+                "RuntimeExceptions must stay non-fatal");
+        String reason = AudioCleanup.stopMessage(null, false, cleanup.message(), false, stopReason);
+        require((AudioCleanup.PAUSE_FAILED + " " + AudioCleanup.FLUSH_FAILED + " " + routeChanged)
+                        .equals(reason),
+                "pause and flush failures must each be reported once: " + reason);
+    }
+
+    private static void testStopMessageKeepsDistinctSentences() {
+        // Only identical whole sentences are merged; a sentence that merely contains
+        // another one (or differs slightly) is kept.
+        String a = "輸出資源清理失敗。";
+        String b = AudioCleanup.RELEASE_FAILED; // "音訊輸出資源清理失敗。" contains a
+        require((b + " " + a).equals(AudioCleanup.stopMessage(null, false, b, false, a)),
+                "a sentence that is only a substring of another must not be dropped");
+        require((AudioCleanup.PAUSE_FAILED + " " + AudioCleanup.FLUSH_FAILED + " "
+                        + AudioCleanup.DETACH_FAILED).equals(AudioCleanup.stopMessage(
+                        AudioCleanup.PAUSE_FAILED, false,
+                        AudioCleanup.PAUSE_FAILED + " " + AudioCleanup.FLUSH_FAILED, false,
+                        AudioCleanup.FLUSH_FAILED + " " + AudioCleanup.DETACH_FAILED)),
+                "duplicates across run failure, cleanup and stop reason must collapse in first-seen order");
+        String fatalTwice = AudioCleanup.stopMessage(null, false, AudioCleanup.FATAL_CLEANUP, true, null);
+        require(AudioCleanup.FATAL_CLEANUP.equals(fatalTwice), "the fatal notice must not repeat");
+        require("".equals(AudioCleanup.stopMessage(null, false, null, false, "")),
+                "an empty stop reason must pass through unchanged");
     }
 
     private static NoiseSuppressorController.SetupException expectSetupFailure(

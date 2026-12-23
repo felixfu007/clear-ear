@@ -262,9 +262,18 @@ final class AudioProcessor {
      * Always in [0, 1] and non-decreasing (Math.cos is semi-monotonic on [0, pi]).
      */
     private float nextFade() {
-        if (fadePosition >= fadeLength) return 1f;
-        float fade = (float) (0.5 * (1 - Math.cos(Math.PI * fadePosition / fadeLength)));
-        fadePosition++;
+        float fade = fadeAt(fadePosition);
+        if (fadePosition < fadeLength) fadePosition++;
+        return fade;
+    }
+
+    /**
+     * Single source of the fade curve, shared by {@link #nextFade} (audio path) and
+     * {@link #fadeGain} (test view) so the two can never drift apart.
+     */
+    private float fadeAt(int position) {
+        if (position >= fadeLength) return 1f;
+        float fade = (float) (0.5 * (1 - Math.cos(Math.PI * position / fadeLength)));
         return Math.max(0f, Math.min(1f, fade));
     }
 
@@ -294,9 +303,7 @@ final class AudioProcessor {
 
     // Read-only views for the JVM tests (no side effects).
     float fadeGain() {
-        if (fadePosition >= fadeLength) return 1f;
-        return Math.max(0f, Math.min(1f,
-                (float) (0.5 * (1 - Math.cos(Math.PI * fadePosition / fadeLength)))));
+        return fadeAt(fadePosition);
     }
 
     float smoothedGain() {
@@ -338,28 +345,35 @@ final class AudioProcessor {
      * one-pole steps of EQ_UPDATE_INTERVAL samples; coefficients are re-derived only
      * when {@link #current} changes. Both values always stay within +-EQ_LIMIT_DB
      * because current only moves between its previous value and a clamped target.
+     * sin(w) / 2 and cos(w) depend only on the fixed centre frequency, so they are
+     * computed once here; a coefficient update only evaluates Math.pow for the gain.
      */
     private final class PeakBand {
         private final Biquad filter = new Biquad();
-        private final double frequency;
+        /** sin(w) / 2 with w = 2 * pi * frequency / sampleRate (Q = 1). */
+        private final double alpha;
+        /** cos(w). */
+        private final double cos;
         float target;
         float current;
 
         PeakBand(double frequency) {
-            this.frequency = frequency;
-            filter.peak(sampleRate, frequency, 0);
+            double w = 2 * Math.PI * frequency / sampleRate;
+            alpha = Math.sin(w) / 2;
+            cos = Math.cos(w);
+            filter.peak(alpha, cos, 0);
         }
 
         void snap() {
             current = target;
-            filter.peak(sampleRate, frequency, current);
+            filter.peak(alpha, cos, current);
         }
 
         /** Advances one EQ update; returns true while still moving. */
         boolean step() {
             if (current == target) return false;
             current = approach(current, target, eqRiseStep, eqFallStep, EQ_SNAP_DB);
-            filter.peak(sampleRate, frequency, current);
+            filter.peak(alpha, cos, current);
             return current != target;
         }
 
@@ -379,11 +393,9 @@ final class AudioProcessor {
                     1 + alpha, -2 * cos, 1 - alpha);
         }
 
-        void peak(int rate, double frequency, double db) {
+        /** RBJ peak with precomputed alpha = sin(w) / 2 and cos = cos(w). */
+        void peak(double alpha, double cos, double db) {
             double a = Math.pow(10, db / 40);
-            double w = 2 * Math.PI * frequency / rate;
-            double alpha = Math.sin(w) / 2;
-            double cos = Math.cos(w);
             set(1 + alpha * a, -2 * cos, 1 - alpha * a,
                     1 + alpha / a, -2 * cos, 1 - alpha / a);
         }
