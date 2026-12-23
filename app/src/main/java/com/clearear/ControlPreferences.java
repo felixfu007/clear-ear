@@ -7,7 +7,8 @@ import android.content.SharedPreferences;
  * Single source for reading the stored audio controls (backlog #16). MainActivity and
  * HearingService both read through here so keys, ranges and the safe defaults for a
  * missing or wrongly typed value cannot drift apart. Reading never writes; the
- * one-time conservative-mode migration stays in MainActivity.
+ * one-time conservative-mode migration is decided by ControlLimits.migrateConservative
+ * and only read/written by MainActivity.
  *
  * <p>Ranges, defaults and clamping live in the android-free {@link ControlLimits}
  * (backlog #15) so they can be JVM-tested; the DEFAULT_* constants below are aliases

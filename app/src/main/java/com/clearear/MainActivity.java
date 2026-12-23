@@ -29,7 +29,8 @@ public final class MainActivity extends Activity {
     // Keys live in ControlPreferences (shared with HearingService, backlog #16); ranges,
     // defaults and clamping live in the android-free ControlLimits (backlog #15).
     // onCreate does not call ControlPreferences.load because the conservative-mode
-    // migration must run between reading gain and the flag; keep both paths in sync.
+    // migration must run between reading gain and the flag (decision in
+    // ControlLimits.migrateConservative); keep both paths in sync.
     private static final int EQ_MIN = ControlLimits.EQ_MIN, EQ_MAX = ControlLimits.EQ_MAX;
     private static final int GAIN_MIN = ControlLimits.GAIN_MIN, GAIN_MAX = ControlLimits.GAIN_MAX;
     private static final int GAIN_CONSERVATIVE_MAX = ControlLimits.GAIN_CONSERVATIVE_MAX;
@@ -205,28 +206,23 @@ public final class MainActivity extends Activity {
      * Afterwards the stored choice is respected, so a user who turned it off stays off.
      */
     private void loadConservativeMode(Bundle state) {
-        if (!preferences.contains(PREF_CONSERVATIVE)) {
-            conservative = true;
-            SharedPreferences.Editor editor = preferences.edit().putBoolean(PREF_CONSERVATIVE, true);
-            if (gain > GAIN_CONSERVATIVE_MAX) {
-                migratedFromGain = gain;
-                gain = GAIN_CONSERVATIVE_MAX;
-                editor.putInt("gain", gain);
-            }
+        // Decision lives in ControlLimits.migrateConservative (JVM-testable, backlog #15);
+        // this method only reads and writes. The flag is read only when the key exists,
+        // and the C-5 note is restored across configuration changes from the saved state.
+        boolean hasKey = preferences.contains(PREF_CONSERVATIVE);
+        boolean stored = hasKey
+                && readBoolean(PREF_CONSERVATIVE, ControlLimits.DEFAULT_CONSERVATIVE);
+        int restored = state != null ? state.getInt(STATE_MIGRATED_FROM, 0) : 0;
+        ControlLimits.ConservativeMigration m =
+                ControlLimits.migrateConservative(gain, hasKey, stored, restored);
+        conservative = m.conservative;
+        gain = m.gain;
+        migratedFromGain = m.migratedFromGain;
+        if (m.writeConservative || m.writeGain) {
+            SharedPreferences.Editor editor = preferences.edit();
+            if (m.writeConservative) editor.putBoolean(PREF_CONSERVATIVE, true);
+            if (m.writeGain) editor.putInt(ControlPreferences.KEY_GAIN, gain);
             editor.apply();
-            return;
-        }
-        conservative = readBoolean(PREF_CONSERVATIVE, ControlLimits.DEFAULT_CONSERVATIVE);
-        if (conservative && gain > GAIN_CONSERVATIVE_MAX) {
-            // Defensive: stored values disagree with the cap; keep field, prefs and
-            // CONTROLS consistent with what the slider can show.
-            gain = GAIN_CONSERVATIVE_MAX;
-            preferences.edit().putInt("gain", gain).apply();
-        }
-        if (state != null) {
-            // Keep the C-5 note across configuration changes until it is dismissed.
-            int restored = state.getInt(STATE_MIGRATED_FROM, 0);
-            if (conservative && restored > GAIN_CONSERVATIVE_MAX) migratedFromGain = restored;
         }
     }
 

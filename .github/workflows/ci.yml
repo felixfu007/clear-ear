@@ -50,6 +50,12 @@ jobs:
           javac -encoding UTF-8 -d build/test-classes-buffer app/src/main/java/com/clearear/OutputBufferTuner.java tests/com/clearear/OutputBufferTunerTest.java
           java -cp build/test-classes-buffer com.clearear.OutputBufferTunerTest
 
+      - name: 保守模式遷移測試（ControlLimits）
+        run: |
+          mkdir -p build/test-classes-limits
+          javac -encoding UTF-8 -d build/test-classes-limits app/src/main/java/com/clearear/ControlLimits.java app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/ControlLimitsMigrationTest.java
+          java -cp build/test-classes-limits com.clearear.ControlLimitsMigrationTest
+
   build-release:
     name: assembleRelease（R8）
     runs-on: ubuntu-latest

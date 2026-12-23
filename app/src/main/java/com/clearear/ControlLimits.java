@@ -10,8 +10,9 @@ package com.clearear;
  * HearingService) goes through {@link #resolve}, while MainActivity does not call
  * load because it must run the one-time conservative-mode migration between reading
  * gain and reading the conservative flag; it uses {@link #clampEq}, {@link #clampGain},
- * {@link #capGain} and {@link #clampBalance} directly. When changing any rule here,
- * keep both paths in sync.
+ * {@link #capGain} and {@link #clampBalance} directly and delegates the migration decision to
+ * {@link #migrateConservative} (MainActivity only reads and writes preferences). When
+ * changing any rule here, keep both paths in sync.
  */
 final class ControlLimits {
     static final int EQ_MIN = -12, EQ_MAX = 12;
@@ -48,6 +49,71 @@ final class ControlLimits {
 
     static int clampBalance(int db) {
         return clamp(db, -BALANCE_LIMIT, BALANCE_LIMIT);
+    }
+
+    /**
+     * Outcome of {@link #migrateConservative}: the values MainActivity adopts and which
+     * preferences it must write back. Immutable.
+     */
+    static final class ConservativeMigration {
+        /** Conservative mode to use. */
+        final boolean conservative;
+        /** Gain to use (clamped, and capped at +12 dB when conservative). */
+        final int gain;
+        /** Pre-migration gain for the C-5 note; 0 means no note. */
+        final int migratedFromGain;
+        /** Write conservative_mode = true (only on the one-time first-upgrade path). */
+        final boolean writeConservative;
+        /** Write {@link #gain} back to the gain key. */
+        final boolean writeGain;
+
+        ConservativeMigration(boolean conservative, int gain, int migratedFromGain,
+                boolean writeConservative, boolean writeGain) {
+            this.conservative = conservative;
+            this.gain = gain;
+            this.migratedFromGain = migratedFromGain;
+            this.writeConservative = writeConservative;
+            this.writeGain = writeGain;
+        }
+    }
+
+    /**
+     * Decides MainActivity's conservative-mode load and one-time migration (spec §3.5)
+     * without touching storage, so the rule can be JVM-tested.
+     *
+     * <ul>
+     *   <li>No stored conservative key (first launch since the feature shipped): mode on,
+     *       write the key; if gain > +12 dB lower it to +12 once, write it back and report
+     *       the old value for the C-5 note. {@code storedConservative} and
+     *       {@code restoredMigratedFrom} are ignored.</li>
+     *   <li>Key present: use {@code storedConservative} (the caller reads it with the
+     *       corrupt-type-safe reader, default on). If on and gain > +12, cap to +12 and
+     *       write gain back (defensive; never writes the key). The C-5 note survives a
+     *       configuration change only when on and {@code restoredMigratedFrom} > +12.</li>
+     * </ul>
+     *
+     * @param gain stored gain; clamped to the gain range here (idempotent for callers
+     *     that already clamped)
+     * @param hasConservativeKey whether the conservative key exists in storage
+     * @param storedConservative stored flag, meaningful only when the key exists
+     * @param restoredMigratedFrom value saved in the instance state, or 0 when there is
+     *     no saved state
+     */
+    static ConservativeMigration migrateConservative(int gain, boolean hasConservativeKey,
+            boolean storedConservative, int restoredMigratedFrom) {
+        int clamped = clampGain(gain);
+        if (!hasConservativeKey) {
+            if (clamped > GAIN_CONSERVATIVE_MAX) {
+                return new ConservativeMigration(true, GAIN_CONSERVATIVE_MAX, clamped, true, true);
+            }
+            return new ConservativeMigration(true, clamped, 0, true, false);
+        }
+        boolean conservative = storedConservative;
+        boolean overCap = conservative && clamped > GAIN_CONSERVATIVE_MAX;
+        int migratedFrom = conservative && restoredMigratedFrom > GAIN_CONSERVATIVE_MAX
+                ? restoredMigratedFrom : 0;
+        return new ConservativeMigration(conservative,
+                overCap ? GAIN_CONSERVATIVE_MAX : clamped, migratedFrom, false, overCap);
     }
 
     /**
