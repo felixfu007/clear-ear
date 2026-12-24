@@ -123,6 +123,7 @@ public final class AudioProcessorTest {
         testFeedbackSaturatedOrGrowingHowlAlwaysStops();
         testFeedbackModulatedExternalTonesNeverStop();
         testFeedbackMuteVerifyExternalBacksOffAndBudget();
+        testFeedbackAllReprobesBackOffAndLoudResets();
         System.out.println("AudioProcessor tests passed");
     }
 
@@ -2687,5 +2688,54 @@ public final class AudioProcessorTest {
             require(loop.maxAbs <= 8192, "hard ceiling exceeded");
         }
         require(finalGain[1] >= finalGain[0] - 1e-6f, "RETRACT must never end quieter than KEEP");
+    }
+
+    // ---- D-9 (decided 2026-12-23), ported from v0.4 unchanged ----
+
+    /**
+     * D-9 (decided): every failed re-probe of the same tone backs off 1 -> 2 -> 4 s, also at
+     * -12 dB; M1: a tone that becomes loud enough for the deep re-probe resets the wait to
+     * 1 s and is then probed at -24 dB.
+     */
+    private static void testFeedbackAllReprobesBackOffAndLoudResets() {
+        FeedbackLoop quiet = new FeedbackLoop(GAIN12, 480, -100);
+        quiet.pathOn = false;
+        long[] starts = new long[8];
+        int count = 0;
+        float lowest = 1f;
+        while (quiet.n < 20L * RATE) {
+            quiet.block(n -> 0.01 * sine3100(n));
+            AudioProcessor p = quiet.processor;
+            if (p.feedbackProbeCount() > count && count < starts.length) starts[count++] = p.feedbackLastProbeSample();
+            lowest = Math.min(lowest, p.duckGain());
+        }
+        requireNoFeedbackChange(quiet.processor, "moderate continuous tone");
+        require(lowest >= AudioProcessor.DUCK_GAIN - 1e-6f, "moderate tone stays at -12 dB");
+        double[] minGap = {1.0, 2.0, 4.0, 4.0};
+        for (int i = 1; i <= 4; i++) {
+            double gap = (starts[i] - starts[i - 1]) / (double) RATE;
+            require(gap >= minGap[i - 1] && gap <= AudioProcessor.REPROBE_MAX_SECONDS + AudioProcessor.PROBE_WINDOW_SECONDS,
+                    "D-9 re-probe gap " + i + ": " + gap + " s");
+        }
+        // M1: moderate for 8 s (back-off grows to 4 s), then 10x louder: re-probed at -24 dB
+        // no later than 1 s (+ one probe) after the change.
+        FeedbackLoop rising = new FeedbackLoop(GAIN12, 480, -100);
+        rising.pathOn = false;
+        Source step = n -> (n < 8L * RATE ? 0.01 : 0.1) * sine3100(n);
+        rising.run(step, 8);
+        int before = rising.processor.feedbackProbeCount();
+        float deepest = 1f;
+        long firstNew = -1;
+        while (rising.n < 10L * RATE) {
+            rising.block(step);
+            deepest = Math.min(deepest, rising.processor.duckGain());
+            if (firstNew < 0 && rising.processor.feedbackProbeCount() > before) {
+                firstNew = rising.processor.feedbackLastProbeSample();
+            }
+        }
+        require(firstNew > 0 && firstNew - 8L * RATE <= (long) ((AudioProcessor.REPROBE_SECONDS
+                + AudioProcessor.PROBE_WINDOW_SECONDS) * RATE), "M1: loud tone re-probed within about 1 s");
+        require(deepest < AudioProcessor.DUCK_GAIN - 1e-3f, "M1: the re-probe after getting loud is -24 dB");
+        requireNoFeedbackChange(rising.processor, "tone getting louder");
     }
 }

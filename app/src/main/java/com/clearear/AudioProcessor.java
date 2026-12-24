@@ -144,7 +144,7 @@ final class AudioProcessor {
     static final int PRE_FRAMES = 3;
     /** Allowed deviation of the rise from release + D^, in analysis frames (+-5 ms). */
     static final int RISE_TOLERANCE_FRAMES = 1;
-    /** D-6 back-off: failed deep re-probes of one tone double the wait, up to this. */
+    /** D-9 back-off: failed (re-)probes of one tone double the wait (1 -> 2 -> 4 s), up to this. */
     static final float REPROBE_MAX_SECONDS = 4.0f;
     /** D-3: after a confirmation, hold the duck this long after the last detection. */
     static final float CONFIRMED_HOLD_SECONDS = 0.100f;
@@ -314,8 +314,12 @@ final class AudioProcessor {
     private float duckStep;
     /** Bin of a locked tone whose lock ran out by time (same tone still present), or -1. */
     private int reprobeBin = -1;
-    /** D-6 back-off: consecutive failed deep re-probes of the current tone (reset when it stops). */
-    private int deepFailures;
+    /** D-9 back-off: consecutive failed (re-)probes of the current tone (reset when it stops). */
+    private int reprobeFailures;
+    /** D-9 M1: whether the last failed probe of the locked tone was a deep (-24 dB) one. */
+    private boolean lastProbeWasDeep;
+    /** D-9 M1: when the current lock started (the first wait is measured from here). */
+    private long lockSince;
     private boolean probeDeep;
     /** Duck may ramp UP to duckFloor (RELEASE stage only); otherwise ducking never rises. */
     private boolean duckRampUp;
@@ -670,23 +674,27 @@ final class AudioProcessor {
                     if (lockMisses >= LOCK_MISS_FRAMES) {
                         lockBin = -1; // the tone ended: a later tone is a new first probe
                         reprobeBin = -1;
-                        deepFailures = 0;
+                        reprobeFailures = 0;
                     } else if (clock >= lockUntil) {
                         reprobeBin = lockBin; // same tone still present: re-probe
                         lockBin = -1;
+                    } else if (nearLock && !lastProbeWasDeep && deepEligible(d, bin)) {
+                        // D-9 M1: the tone got loud enough for the deep re-probe: the next
+                        // wait is reset to the first (1 s) one; a failure of that deep
+                        // re-probe then doubles it to 2 s.
+                        reprobeFailures = Math.min(reprobeFailures, 1);
+                        lockUntil = Math.min(lockUntil, lockSince + reprobeSamples);
                     }
                 } else if (reprobeBin >= 0 && !(candidate
                         && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE)) {
                     reprobeBin = -1;
-                    deepFailures = 0;
+                    reprobeFailures = 0;
                 }
                 if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)) {
                     boolean reprobe = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE;
-                    if (!reprobe) deepFailures = 0;
+                    if (!reprobe) reprobeFailures = 0;
                     // D-6: the deeper re-probe only for a very loud tone.
-                    float levelDb = d.peakLevelDb();
-                    probeDeep = reprobe && (levelDb >= DEEP_INPUT_MIN_DB
-                            || levelDb + outputOffsetDb(bin) >= DEEP_OUTPUT_MIN_DB);
+                    probeDeep = reprobe && deepEligible(d, bin);
                     reprobeBin = -1;
                     feedbackState = FEEDBACK_PROBE;
                     trackBin = bin;
@@ -851,18 +859,29 @@ final class AudioProcessor {
         return (after - before) / m;
     }
 
+    /** D-6: input peak >= -6 dBFS or estimated output >= -18 dBFS. */
+    private boolean deepEligible(FeedbackDetector d, int bin) {
+        float levelDb = d.peakLevelDb();
+        return levelDb >= DEEP_INPUT_MIN_DB || levelDb + outputOffsetDb(bin) >= DEEP_OUTPUT_MIN_DB;
+    }
+
     /**
      * No causal evidence: external sound. Recover quickly (tau 50 ms), reduce nothing,
-     * count nothing; ignore this tone until it ends, or until the re-probe wait passes
-     * (1 s; D-6 back-off 1 -> 2 -> 4 s after failed deep re-probes of the same tone).
+     * count nothing; ignore this tone until it ends, or until the re-probe wait passes.
+     * D-9 (decided 2026-12-23): every failed (re-)probe of the same tone (-12 or -24 dB)
+     * doubles the wait, 1 -> 2 -> 4 s (cap 4 s); an interruption of the tone (>= 2 frames
+     * without a candidate near it) resets it. v0.5: a stop verification that ends
+     * "external" and an S-a release also end here (same tone lock and back-off).
      */
     private void probeExternal() {
         feedbackState = FEEDBACK_IDLE;
         duckDown = false;
         duckRampUp = false;
-        if (probeDeep) deepFailures++;
-        long wait = reprobeSamples << Math.min(deepFailures, 30);
+        long wait = reprobeSamples << Math.min(reprobeFailures, 30);
+        reprobeFailures++;
+        lastProbeWasDeep = probeDeep;
         lockBin = trackBin;
+        lockSince = clock;
         lockUntil = clock + Math.min(wait, Math.round(REPROBE_MAX_SECONDS * (double) sampleRate));
         lockMisses = 0;
         externalCount++;
