@@ -1,0 +1,55 @@
+# feedback-scan：嘯叫偵測長時間掃描工具（backlog #13）
+
+JVM 閉迴路掃描 harness，用來產生 `docs/design/feedback-detection-proposal.md` §0.5 的對照數據。
+**不在 CI 編譯清單內**，不是 JVM 單元測試的一部分；跑一次要幾分鐘到十幾分鐘（多核心平行）。
+模擬模型與 `tests/com/clearear/AudioProcessorTest.java` 的 `FeedbackLoop` 相同：
+麥克風 = 外來音 + g × 帶通 3 kHz（Q5 或 Q15）（左聲道輸出延遲 D）+ −70 dBFS 雜訊，麥克風 int16 飽和。
+JVM 結果不能取代實機量測（proposal §5.2、R-1..R-9）。
+
+## 建置
+
+在 repo 根目錄（需要 git，會從歷史取出舊版處理器）：
+
+```sh
+sh tools/feedback-scan/build.sh
+```
+
+- `build/harness/v03`：`a9c5cb3` 的 AudioProcessor（提案 0.3）
+- `build/harness/v04`：`wip/13-feedback-v04`（提案 0.4，已否決；分支不存在時略過）
+- `build/harness/v05`：工作樹中的 AudioProcessor（含 safety-reviewer 第四輪的重現程式 `Review*.java`）
+
+預設使用 JDK 17（`C:\Program Files\Eclipse Adoptium\jdk-17.0.19.10-hotspot`），可用環境變數 `JDK17_HOME` 覆寫。
+
+## 執行
+
+```sh
+java -cp build/harness/v05 com.clearear.FeedbackScan <模式> [參數] [retract|noacc|keep]
+```
+
+| 模式 | 內容 |
+|---|---|
+| `neg 30` | 負向矩陣 1232 例 × 30 s：正弦／方波調幅、成串響調幅警報、線性顫音、trill、同頻隨機階梯。印出各族群的誤確認、**停止數**、驗證次數、靜音、最終降值、**衰減時間占比**（duck、−6 dB 上限、靜音任一生效） |
+| `must 15`、`must 90` | 必停矩陣 96 例：Q5/Q15 × 迴路 5/100/200 ms × 超額 6/12/18/24 × 放大 0/18 × EQ 0/+12 |
+| `pos 30`、`pos 120` | 擴充矩陣 420 例：Q5/Q15 × 迴路 5–250 ms × 超額 2–24 × 放大 0/12/18 × EQ 0/12 |
+| `masked` | C-4 最壞情況：每次靜音驗證期間都疊加同頻外來音的真嘯叫，90 s 暴露 |
+| `duty` | 持續外來純音（−40／−20 dBFS、+12 dB、30 s）的暫降占比（D-9） |
+| `alarm 120` | 顧問語料：T3（3 kHz 正弦、520 Hz 方波）、T4 CO（3.1 kHz）× 放大 0/12/18：停止、警報響時的衰減占比（顧問主觀目標 ≤ 10%）、C-4 預算過滿時間占比 |
+| `hop <換音秒數> <種子數> <放大> <秒數> <種子起點>` | 第四輪審查的誤停掃描：12 個音高輪換＋隨機階梯；每個停止列出確認的 D̂、最後一次驗證的 lag／onset／路徑與先前每次驗證結果。例：`hop 0.6 200 18 180 20000` |
+| `old` | v0.3 既有負向掃描（衰減、淡出、突然結束、鐘聲、殘響必要＋擴充 791 例） |
+| `trace <放大> <EQ> <迴路ms> <超額> <Q> <秒數>` | 單一閉迴路例的狀態變化 |
+
+政策旗標只對 v0.5 有效：`retract`（產品預設）、`keep`、`noacc`。
+
+**暴露時間**：以與迴路同 Q 的 3 kHz 帶通濾波左聲道輸出，取 5 ms 區塊峰值，高於 −30 dBFS 的累積秒數（從開始算到停止或 run 結束）。
+**首次確認時間**：從第一次探測開始，到第一次進入 CONFIRMED／VERIFY 或停止（5 ms 解析度）。
+
+## 第四輪審查重現程式（原樣匯入，只讀私有欄位，僅 v0.5）
+
+```sh
+java -cp build/harness/v05 com.clearear.ReviewFalseStop 0.6 200 18 180 20000
+java -cp build/harness/v05 com.clearear.ReviewTrace3 5240 0.6 18 87.38
+java -cp build/harness/v05 com.clearear.ReviewGone 0.6 20024 20076 20060
+java -cp build/harness/v05 com.clearear.ReviewFalseStopP 0.6 200 18 180 20000 <0=KEEP|1=RETRACT|2=NO_ACCUMULATE>
+```
+
+這些程式以反射讀取 `AudioProcessor` 的私有欄位（`verifyLag`、`verifySegment`、`verifyRunStart` 等）；欄位改名時需要同步修改。

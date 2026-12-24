@@ -214,15 +214,19 @@ final class AudioProcessor {
      * detection of the same tone runs a second verification at once.
      */
     static final float ARM_SECONDS = 60f;
-    /** C-4: back-off after an "external" verdict: starts at 4 s, doubles, cap 60 s. */
+    /** C-4: back-off after an "external" verdict: starts at 4 s, doubles, cap 16 s (lead's ruling 2026-12-24 after the advisor; was 60 s). */
     static final float MUTE_BACKOFF_MIN_SECONDS = 4f;
-    static final float MUTE_BACKOFF_MAX_SECONDS = 60f;
+    static final float MUTE_BACKOFF_MAX_SECONDS = 16f;
     /** C-4: the back-off resets when the tone (+-2 bins) has been absent this long. */
     static final float MUTE_BACKOFF_RESET_SECONDS = 1f;
     /** C-4: global budget: muted time within any MUTE_BUDGET_WINDOW_SECONDS. */
     static final float MUTE_BUDGET_SECONDS = 3f;
     static final float MUTE_BUDGET_WINDOW_SECONDS = 60f;
-    /** Policy for the -6 dB of a confirmation whose stop verification said "external". */
+    /**
+     * Policy for the -6 dB of a confirmation whose stop verification said "external".
+     * Product default RETRACT (lead's ruling 2026-12-24); KEEP and NO_ACCUMULATE remain only
+     * for harness comparison through {@link #setMuteCancelPolicy}.
+     */
     static final int MUTE_CANCEL_KEEP = 0;
     static final int MUTE_CANCEL_RETRACT = 1;
     static final int MUTE_CANCEL_NO_ACCUMULATE = 2;
@@ -397,9 +401,11 @@ final class AudioProcessor {
     private long backoffUntil;
     private long backoffLastSeen;
     private int backoffExponent;
-    private final long[] budgetStart = new long[8];
-    private final long[] budgetLength = new long[8];
-    private int budgetPos;
+    /** C4-a: actual muted samples per analysis frame over the last 60 s, and their sum. */
+    private final short[] muteWindow;
+    private int muteWindowPos;
+    private long muteWindowSum;
+    private int mutedThisFrame;
     private final long backoffMinSamples;
     private final long backoffMaxSamples;
     private final long backoffResetSamples;
@@ -407,7 +413,7 @@ final class AudioProcessor {
     private final long budgetWindowSamples;
     private final long armSamples;
     private final long preWaitSamples;
-    private int cancelPolicy = MUTE_CANCEL_KEEP;
+    private int cancelPolicy = MUTE_CANCEL_RETRACT;
     private int prevCapDb = -1;
     private boolean prevCapActive;
     /** Clamped snapshot makeup gain before any feedback cap (dB). */
@@ -479,7 +485,7 @@ final class AudioProcessor {
         budgetWindowSamples = Math.round(MUTE_BUDGET_WINDOW_SECONDS * (double) sampleRate);
         armSamples = Math.round(ARM_SECONDS * (double) sampleRate);
         preWaitSamples = Math.round(PRE_WAIT_SECONDS * (double) sampleRate);
-        java.util.Arrays.fill(budgetStart, Long.MIN_VALUE / 2);
+        muteWindow = new short[(int) (budgetWindowSamples / detector.hop)];
     }
 
     /**
@@ -624,9 +630,12 @@ final class AudioProcessor {
         // a table value in [0, 1]: only ever quieter; 1 exactly when not muting.
         if (muted) {
             if (mutePos < muteRamp.length - 1) mutePos++;
-            mutedSamples++;
         } else if (mutePos > 0) {
             mutePos--;
+        }
+        if (mutePos > 0) {
+            mutedSamples++; // multiplier below 1 (ramps included): C4-a counts these
+            mutedThisFrame++;
         }
         return value * duck * muteRamp[mutePos];
     }
@@ -648,6 +657,11 @@ final class AudioProcessor {
         histBin[h] = candidate ? bin : -1;
         histPeak[h] = d.peakLevelDb();
         histMean[h] = d.meanLevelDb();
+        // C4-a: slide the 60 s window of actual muted samples by one analysis frame.
+        muteWindowSum += mutedThisFrame - muteWindow[muteWindowPos];
+        muteWindow[muteWindowPos] = (short) mutedThisFrame;
+        muteWindowPos = (muteWindowPos + 1) % muteWindow.length;
+        mutedThisFrame = 0;
         // C-4: the back-off of one tone resets after it has been absent for 1 s.
         if (backoffBin >= 0) {
             if (candidate && Math.abs(bin - backoffBin) <= LOCK_BIN_TOLERANCE) {
@@ -661,7 +675,8 @@ final class AudioProcessor {
         switch (feedbackState) {
             case FEEDBACK_IDLE:
                 if (judged && armedBin >= 0 && Math.abs(bin - armedBin) <= LOCK_BIN_TOLERANCE
-                        && verificationAllowed(bin, armedLag) && preWindowSteady(bin, frameIndex, armedLag)) {
+                        && verificationAllowed(bin, armedLag) && tonePresent(d, bin)
+                        && preWindowSteady(bin, frameIndex, armedLag)) {
                     // Armed stop (after a "gone" verification, or a S-b / S-c that waited
                     // for a steady pre-window): verify at once, no new probe.
                     trackBin = bin;
@@ -792,7 +807,8 @@ final class AudioProcessor {
                     holdUntil = clock + holdSamples;
                     duckDown = true;
                     if (armedBin >= 0 && Math.abs(bin - armedBin) <= LOCK_BIN_TOLERANCE
-                            && verificationAllowed(bin, armedLag) && preWindowSteady(bin, frameIndex, armedLag)) {
+                            && verificationAllowed(bin, armedLag) && tonePresent(d, bin)
+                        && preWindowSteady(bin, frameIndex, armedLag)) {
                         startVerification(armedCause, armedLag, armedGone);
                     } else if (clock - confirmTime >= persistentStopSamples) {
                         // S-a condition: detected without any gap >= the hold since the
@@ -800,7 +816,8 @@ final class AudioProcessor {
                         // v0.5: the stop needs the mute verification (only after a steady
                         // 100 ms pre-window, outside the C-4 back-off and budget).
                         if (persistentSince < 0) persistentSince = clock;
-                        if (verificationAllowed(trackBin, (int) loopDelay) && preWindowSteady(trackBin, frameIndex, (int) loopDelay)) {
+                        if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(d, trackBin)
+                                && preWindowSteady(trackBin, frameIndex, (int) loopDelay)) {
                             startVerification(STOP_PERSISTENT, (int) loopDelay, false);
                         } else if (clock - persistentSince >= preWaitSamples && !pendingEvent
                                 && armedBin < 0) {
@@ -910,7 +927,8 @@ final class AudioProcessor {
             }
             boolean gone = armedTone && armedGone;
             enterHold();
-            if (verificationAllowed(trackBin, (int) loopDelay) && preWindowSteady(trackBin, probeStartFrame, (int) loopDelay)) {
+            if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(detector, trackBin)
+                    && preWindowSteady(trackBin, probeStartFrame, (int) loopDelay)) {
                 startVerification(cause, (int) loopDelay, gone);
             } else {
                 arm(cause, (int) loopDelay, gone);
@@ -1005,21 +1023,28 @@ final class AudioProcessor {
         duckDown = true;
         muted = true;
         verifyCount++;
-        verifyBudgetSlot = budgetPos;
-        budgetStart[budgetPos] = clock;
-        budgetLength[budgetPos] = 2L * verifySegment * detector.hop;
-        budgetPos = (budgetPos + 1) % budgetStart.length;
     }
 
     /**
      * One analysis frame of the verification (frame s after its start). For a mute
      * starting at frame a and D^ = L frames, allowing +-1 frame on D^, the 10.7 ms window
-     * and the 5 ms ramp: frames a+1 .. a+L-1 still hear the loop (must NOT be silent: a
-     * tone that vanishes before the causal time is external); frames a+L+5 .. a+seg+L-1
-     * cannot hear any loop signal whatever the loop gain (must ALL be silent: anything
-     * there is external). Mute 2 runs only if the tone came back ("present"); if it stayed
-     * away until mute 2 ("gone", e.g. a short loop whose loop gain at the restore level is
-     * below 1), the stop is armed and the next detection of the tone verifies again.
+     * and the 5 ms ramp:
+     * <ul>
+     * <li>frames a+L+5 .. a+seg+L-1 cannot hear any loop signal whatever the loop gain:
+     *     they must ALL be silent (anything there is external);</li>
+     * <li>causal onset (B-2, review round 4): the continuous silence that covers them must
+     *     have STARTED at a+L-1 .. a+L+5. A tone that fell silent earlier (before the mute
+     *     could act, or before the verification) is external. Frames before a+L-1 are not
+     *     required to be loud: in long loops the probe's own -12 / -6 dB steps recirculate
+     *     every D, so a short dip there is not evidence of anything.</li>
+     * </ul>
+     * Mute 2 runs only if the tone came back ("present"); if the causal silence of mute 1
+     * simply continued until mute 2 ("gone", e.g. a short loop whose loop gain at the
+     * restore level is below 1), the stop is armed and the next detection verifies again.
+     * D^ re-measurement (B-1): if the D^ window is not silent, a later notch (onset - 3
+     * >= D^ + 2, within 300 ms, at least seg - 5 frames long) is accepted as the true loop
+     * delay; an earlier one never is (a measured D^ cannot be too long: the DOWN stage
+     * cannot see a step before the loop delay).
      */
     private void verifyStep(FeedbackDetector d) {
         int s = ++verifyFrame;
@@ -1027,23 +1052,26 @@ final class AudioProcessor {
         boolean silent = level <= verifyRef - MUTE_DROP_DB || !d.binTonal(trackBin, CONFIRM_TONAL_DB);
         int lag = verifyLag;
         int seg = verifySegment;
+        int rel = verifyPhase2 ? s - verifyMute2 : s;
+        // Continuous silent run of the current mute (frames relative to its start).
+        int notch = -1;
+        if (silent) {
+            if (verifyRun++ == 0) verifyRunStart = rel;
+        } else {
+            if (verifyRun >= seg - 5) notch = verifyRunStart;
+            verifyRun = 0;
+        }
+        boolean causalOnset = verifyRun > 0 && onsetNear(verifyRunStart, lag);
+        // The DOWN stage can lock onto twice the loop delay (e_j also steps at j = 2 D):
+        // in mute 1 of a first verification, an onset at D^ / 2 is causal for D = D^ / 2.
+        int half = (lag + 1) / 2;
+        boolean halfOnset = !verifyPhase2 && !verifyAfterGone && lag >= 4 && verifyRun > 0
+                && !causalOnset && onsetNear(verifyRunStart, half);
         if (!verifyPhase2) {
             if (s == seg) muted = false;
-            // Mute 1 silent runs, from the start: a run of >= seg - 5 frames is the notch
-            // the mute leaves at the microphone one (true) loop delay later.
-            int notch = -1;
-            if (silent) {
-                if (verifyRun++ == 0) verifyRunStart = s;
-            } else {
-                if (verifyRun >= seg - 5 && verifyRunStart >= 2) notch = verifyRunStart;
-                verifyRun = 0;
-            }
             if (verifySearching) {
-                // D^ from the confirmation was wrong (e.g. a spurious lag of 1 frame in a
-                // long loop): accept the notch at its measured onset, then mute 2 must
-                // show the same loop delay (+-1 frame) again.
-                if (notch >= 0) {
-                    startMute2(Math.max(1, notch - 3), level);
+                if (notch >= 0 && notch - 3 >= lag + 2 && notch - 3 <= maxLagFrames) {
+                    startMute2(notch - 3, level);
                 } else if (s > maxLagFrames + seg + 5) {
                     verifyEnd(VERIFY_EXTERNAL);
                 }
@@ -1053,17 +1081,23 @@ final class AudioProcessor {
                 if (!silent) {
                     startMute2(lag, level);
                 } else {
-                    verifyEnd(verifyReappeared ? VERIFY_EXTERNAL : VERIFY_GONE);
+                    // Gone only if the causal silence of mute 1 never ended.
+                    if (halfOnset && !verifyReappeared) verifyLag = half; // armed with the true D
+                    verifyEnd((causalOnset || halfOnset) && !verifyReappeared ? VERIFY_GONE : VERIFY_EXTERNAL);
                 }
                 return;
             }
-            if (s >= lag + 5 && s <= seg + lag - 1 && !silent) {
-                // Not silent where the loop cannot reach the microphone at D^: external,
-                // unless the notch shows up at another loop delay (search up to 300 ms).
-                if (notch >= 0 && notch != lag + 5) {
-                    startMute2(Math.max(1, notch - 3), level);
-                } else {
+            if (s >= lag + 5 && s <= seg + lag - 1) {
+                if (!silent) {
+                    // Not silent where the loop cannot reach the microphone at D^: external,
+                    // unless the notch shows up later (D^ measured too short).
                     verifySearching = true;
+                } else if (s == seg + lag - 1) {
+                    if (halfOnset) {
+                        verifyLag = half; // mute 2 / re-verification use the true D
+                    } else if (!causalOnset) {
+                        verifyEnd(VERIFY_EXTERNAL); // fell silent before the causal time
+                    }
                 }
                 return;
             }
@@ -1071,32 +1105,39 @@ final class AudioProcessor {
             return;
         }
         if (s == verifyMute2 + seg) muted = false;
-        int rel = s - verifyMute2;
         if (rel >= lag + 5 && rel <= seg + lag - 1) {
             if (!silent) {
                 verifyEnd(VERIFY_EXTERNAL);
             } else if (rel == seg + lag - 1) {
-                verifyEnd(VERIFY_PASS);
+                verifyEnd(causalOnset ? VERIFY_PASS : VERIFY_EXTERNAL);
             }
         }
+    }
+
+    /** Causal onset: the continuous silence began at D - 1 .. D + 5 frames after the mute started. */
+    private static boolean onsetNear(int start, int lag) {
+        return start >= lag - 1 && start <= lag + 5;
+    }
+
+    /** The tracked tone is there to be tested: tonal and above the input gate (-60 dBFS). */
+    private static boolean tonePresent(FeedbackDetector d, int bin) {
+        return d.binTonal(bin, CONFIRM_TONAL_DB) && d.binLevelDb(bin) >= FeedbackDetector.INPUT_GATE_DB;
     }
 
     private boolean verifySearching;
     private int verifyRun;
     private int verifyRunStart;
-    private int verifyBudgetSlot;
 
     /** Starts mute 2 now (the tone is present) for loop delay {@code lag} frames (C-1). */
     private void startMute2(int lag, float level) {
         verifyPhase2 = true;
         verifySearching = false;
         verifyLag = lag;
-        int previous = verifySegment;
         verifySegment = Math.min(lag + muteExtraFrames, muteMaxFrames);
         verifyMute2 = verifyFrame;
         verifyRef = level;
+        verifyRun = 0;
         muted = true;
-        budgetLength[verifyBudgetSlot] = (long) (previous + verifySegment) * detector.hop;
     }
 
     private static final int VERIFY_PASS = 0;
@@ -1120,7 +1161,9 @@ final class AudioProcessor {
             enterHold();
             return;
         }
-        // External: no stop. Policy for this confirmation's -6 dB (default: keep).
+        // External: no stop. Policy for this confirmation's -6 dB (default RETRACT, lead's
+        // ruling 2026-12-24). C4-c: the duck is released by probeExternal() with the D-3 tau
+        // 50 ms rise (no step); the mute already ramped out (5 ms raised cosine).
         verifyExternalCount++;
         armedBin = -1;
         armedGone = false;
@@ -1131,7 +1174,7 @@ final class AudioProcessor {
             capActive = prevCapActive;
             recomputeGainTarget();
         }
-        // C-4 back-off for this tone: 4 s, doubling, cap 60 s.
+        // C-4 back-off for this tone: 4 s, doubling, cap MUTE_BACKOFF_MAX_SECONDS (16 s).
         if (backoffBin >= 0 && Math.abs(trackBin - backoffBin) <= LOCK_BIN_TOLERANCE) {
             backoffExponent = Math.min(backoffExponent + 1, 20);
         } else {
@@ -1149,19 +1192,20 @@ final class AudioProcessor {
     }
 
     /**
-     * C-4: not backed off for this tone, and the global mute budget allows one more
-     * verification at loop delay {@code lag}, counted at its worst case (mute 1 plus the
-     * longest mute 2 the D^ search may choose).
+     * C-4 / C4-a: not backed off for this tone, and the global budget allows one more
+     * verification at loop delay {@code lag}. The budget counts the ACTUAL samples with
+     * the mute multiplier below 1 (ramps included) in a sliding 60 s window; the next
+     * verification is counted at its worst case (mute 1 plus the longest mute 2 the D^
+     * search may choose, plus both ramps out). A long D^ is therefore postponed by the
+     * budget, never shortened; a refused verification only postpones (C4-b: no stop
+     * without verification, duck and clip unchanged).
      */
     private boolean verificationAllowed(int bin, int lag) {
         if (backoffActive(bin)) return false;
-        long used = 0;
-        for (int i = 0; i < budgetStart.length; i++) {
-            if (clock - budgetStart[i] < budgetWindowSamples) used += budgetLength[i];
-        }
         long planned = (long) (Math.min(Math.max(1, lag) + muteExtraFrames, muteMaxFrames)
-                + Math.min(maxLagFrames + muteExtraFrames, muteMaxFrames)) * detector.hop;
-        return used + planned <= budgetSamples;
+                + Math.min(maxLagFrames + muteExtraFrames, muteMaxFrames)) * detector.hop
+                + 2L * (muteRamp.length - 1);
+        return muteWindowSum + planned <= budgetSamples;
     }
 
     /**
@@ -1174,6 +1218,12 @@ final class AudioProcessor {
      * at least 2 frames longer than this maximum and still shows. A frame without a
      * candidate near the bin counts at the band mean level (absent), so growth (absent,
      * then present) is not a dip. Allocation-free.
+     *
+     * <p>N2 (review round 4): for D^ >= PRE_WINDOW_FRAMES (100 ms) no pre-window frame is
+     * evaluated and this returns true BY DESIGN: the silent window alone (D^ + 3 frames
+     * >= 115 ms of continuous silence with a causal onset) already exceeds one period of
+     * any modulation >= 10 Hz. If a needed history frame is missing (only right after the
+     * processor started) this returns false (no verification yet).
      */
     private boolean preWindowSteady(int bin, long endFrame, int lag) {
         int span = Math.max(1, lag);
@@ -1181,10 +1231,9 @@ final class AudioProcessor {
         for (long k = endFrame - Math.max(0, PRE_WINDOW_FRAMES - lag) + 1; k <= endFrame; k++) {
             float level = -Float.MAX_VALUE;
             for (long j = k - span; j <= k; j++) {
-                if (j < 0 || frameIndex - j >= histBin.length) continue;
+                if (j < 0 || frameIndex - j >= histBin.length) return false;
                 level = Math.max(level, toneLevel(j, bin));
             }
-            if (level == -Float.MAX_VALUE) continue;
             runMax = Math.max(runMax, level);
             if (runMax - level >= PRE_DIP_DB) return false;
         }
@@ -1364,6 +1413,11 @@ final class AudioProcessor {
         return mutedSamples;
     }
 
+    /** C4-a: actual muted samples in the current sliding 60 s window. */
+    long feedbackMuteWindowSamples() {
+        return muteWindowSum;
+    }
+
     /** Loop delay D^ (analysis frames) measured by the latest DOWN stage. */
     int feedbackLoopDelayFrames() {
         return (int) loopDelay;
@@ -1376,7 +1430,7 @@ final class AudioProcessor {
 
     /**
      * TEST / HARNESS ONLY (AudioEngine never calls it): policy for the -6 dB of a
-     * confirmation whose stop verification ended "external". Default KEEP (current ruling).
+     * confirmation whose stop verification ended "external". Default RETRACT (lead's ruling 2026-12-24).
      */
     void setMuteCancelPolicy(int policy) {
         cancelPolicy = policy;

@@ -124,6 +124,7 @@ public final class AudioProcessorTest {
         testFeedbackModulatedExternalTonesNeverStop();
         testFeedbackMuteVerifyExternalBacksOffAndBudget();
         testFeedbackAllReprobesBackOffAndLoudResets();
+        testFeedbackExternalVerdictRetractsAndReleasesDuckSmoothly();
         System.out.println("AudioProcessor tests passed");
     }
 
@@ -1686,6 +1687,8 @@ public final class AudioProcessorTest {
         long n;
         int maxAbs;
         boolean pathOn = true;
+        /** v0.5: peak of the band-passed fed-back output (the acoustic path, before g) in the last block. */
+        double bandPeak;
 
         FeedbackLoop(AudioProcessor.Controls controls, int delay, double excessDb) {
             this(controls, delay, excessDb, 5.0);
@@ -1708,6 +1711,7 @@ public final class AudioProcessorTest {
         }
 
         void block(Source source) {
+            bandPeak = 0;
             for (int i = 0; i < BLOCK; i++) {
                 double fed = ring[(pos + i) % ring.length];
                 double y = b0 * fed + b2 * x2 - a1 * y1 - a2 * y2;
@@ -1716,6 +1720,7 @@ public final class AudioProcessorTest {
                 y2 = y1;
                 y1 = y;
                 double v = source.at(n + i) + (pathOn ? g * y : 0) + noise.nextGaussian() * 3e-4;
+                bandPeak = Math.max(bandPeak, Math.abs(y));
                 mic[i] = (short) Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
             }
             processor.processStereo(mic, BLOCK, controls, out);
@@ -2407,6 +2412,7 @@ public final class AudioProcessorTest {
                 "C-3: 5 ms raised-cosine ramp (>= 2 ms)");
         require(AudioProcessor.MUTE_BACKOFF_MIN_SECONDS >= 4f, "C-4: back-off starts at >= 4 s");
         require(AudioProcessor.MUTE_BACKOFF_MAX_SECONDS <= 60f, "C-4: back-off cap 60 s");
+        require(AudioProcessor.MUTE_BACKOFF_MAX_SECONDS == 16f, "C-4 (lead 2026-12-24 after the advisor): cap 16 s");
         require(AudioProcessor.MUTE_BACKOFF_RESET_SECONDS >= 1f, "C-4: reset only after the tone is gone >= 1 s");
         require(AudioProcessor.MUTE_BUDGET_SECONDS <= 3f && AudioProcessor.MUTE_BUDGET_WINDOW_SECONDS >= 60f,
                 "C-4: <= 3 s of mute within any 60 s");
@@ -2545,6 +2551,58 @@ public final class AudioProcessorTest {
         }
         System.out.println("  saturated / growing feedback: " + runs + " runs all stopped; latest stop gain 0 "
                 + Math.round(worst0 * 100) / 100.0 + " s, gain 18 " + Math.round(worst * 100) / 100.0 + " s");
+        // N3 (review round 4): over the whole grid Q5/Q15 x loop 5/100/200 ms x gain 0/18 x
+        // EQ 0/+12 x excess 6/12/18/24, every case with at least one confirmation stops or is
+        // gone (band-passed output below -30 dBFS for the last 2 s) within 15 s, or within 90 s for the slow ones;
+        // the cases excluded from "must stop" are exactly the never-confirmed ones (deep
+        // microphone saturation, D-10; identical in v0.3).
+        java.util.Set<String> expectedNever = new java.util.TreeSet<>(java.util.Arrays.asList(
+                "Q15 gain 0 EQ 0 loop 100 ms X 18", "Q15 gain 0 EQ 0 loop 100 ms X 24",
+                "Q15 gain 0 EQ 0 loop 200 ms X 24", "Q15 gain 0 EQ 12 loop 100 ms X 18",
+                "Q15 gain 0 EQ 12 loop 100 ms X 24", "Q15 gain 0 EQ 12 loop 200 ms X 24",
+                "Q15 gain 0 EQ 12 loop 5 ms X 24", "Q15 gain 18 EQ 12 loop 100 ms X 24",
+                "Q15 gain 18 EQ 12 loop 200 ms X 24", "Q5 gain 0 EQ 0 loop 5 ms X 24",
+                "Q5 gain 0 EQ 12 loop 200 ms X 24"));
+        java.util.Set<String> never = new java.util.TreeSet<>();
+        int slow = 0;
+        for (double q : new double[] {5, 15}) {
+            for (int ms : new int[] {5, 100, 200}) {
+                for (float g : new float[] {0, 18}) {
+                    for (float eq : new float[] {0, 12}) {
+                        for (double excess : new double[] {6, 12, 18, 24}) {
+                            String label = "Q" + (int) q + " gain " + (int) g + " EQ " + (int) eq + " loop " + ms
+                                    + " ms X " + (int) excess;
+                            FeedbackLoop loop = new FeedbackLoop(new AudioProcessor.Controls(eq, eq, eq, g, false, false, 0),
+                                    ms * RATE / 1000, excess, q);
+                            AudioProcessor p = loop.processor;
+                            boolean confirmed = false;
+                            long lastActivity = 0;
+                            long limit = 15L * RATE;
+                            while (loop.n < limit && !p.feedbackStopRequested()) {
+                                loop.block(SILENT);
+                                int st = p.feedbackState();
+                                if (st == AudioProcessor.FEEDBACK_CONFIRMED || st == AudioProcessor.FEEDBACK_VERIFY) confirmed = true;
+                                // Howl present: the band-passed output (same Q as the acoustic path) above -30 dBFS.
+                                if (loop.bandPeak > Math.pow(10, -30 / 20.0)) lastActivity = loop.n;
+                                boolean gone = loop.n - lastActivity >= 2L * RATE;
+                                if (loop.n >= limit && !gone && confirmed && limit == 15L * RATE) {
+                                    limit = 90L * RATE; // slow case: allow up to 90 s
+                                    slow++;
+                                }
+                            }
+                            boolean gone = loop.n - lastActivity >= 2L * RATE;
+                            require(loop.maxAbs <= 8192, label + ": hard ceiling exceeded");
+                            if (p.feedbackStopRequested() || gone) continue;
+                            require(!confirmed, label + ": confirmed but neither stopped nor gone within 90 s");
+                            never.add(label);
+                        }
+                    }
+                }
+            }
+        }
+        require(never.equals(expectedNever), "N3: never-confirmed (excluded) set changed: " + never);
+        System.out.println("  N3 grid: 96 runs; confirmed cases all stopped or gone (" + slow
+                + " needed more than 15 s); excluded = " + never.size() + " never-confirmed cases");
     }
 
     /** dB amplitude modulation as in the v0.5 scan harness (phase offset from rate and depth). */
@@ -2560,7 +2618,7 @@ public final class AudioProcessorTest {
 
     /**
      * Hard requirement: external tones never stop (v0.3 stopped on every case below, v0.4
-     * on the gated / step ones): dB-sine / square AM 10..24 Hz x 12..60 dB, gated AM alarms
+     * on the gated / step ones, 914cf4c on the review round 4 hopping-step seeds): dB-sine / square AM 10..24 Hz x 12..60 dB, gated AM alarms
      * (0.5 s on / 0.5 s off), linear vibrato, trills, random same-pitch level steps, at
      * +0 (S-c path), +12 and +18 dB. False confirmations (-6 dB, counted) are allowed by the
      * 2026-12-23 ruling and only reported. Every sample <= 8192.
@@ -2607,6 +2665,15 @@ public final class AudioProcessorTest {
                 }, gain, 15.0});
             }
         }
+        // Review round 4: random level steps on 12 rotating pitches (every 0.6 s or 1.5 s),
+        // gain 18: these seeds stopped v0.5 at 914cf4c (B-1 notch re-search 44 -> 1 frame,
+        // B-2 "gone" with a silence that began before D^); run past the old stop time.
+        double[][] hopping = {{5240, 0.6, 90}, {20024, 0.6, 160}, {20076, 0.6, 95}, {20060, 0.6, 75},
+            {20172, 0.6, 70}, {20070, 0.6, 80}, {20020, 1.5, 85}};
+        for (double[] c : hopping) {
+            cases.add(new Object[] {"hopping steps seed " + (int) c[0] + " every " + c[1] + " s",
+                    hoppingSteps((int) c[0], c[1]), 18f, c[2]});
+        }
         int[][] steps = {{0, 0}, {2, 0}, {2, 18}, {3, 0}, {6, 0}, {6, 18}, {7, 0}, {7, 18}, {11, 0}, {20, 0}, {20, 18}};
         for (int[] c : steps) {
             java.util.Random random = new java.util.Random(1000 + c[0]);
@@ -2637,6 +2704,21 @@ public final class AudioProcessorTest {
                 + events + ", mute verifications " + verifications);
     }
 
+    /** Review round 4 source: random level steps (-34..-8 dBFS, 20..300 ms) on 12 pitches rotating every {@code hop} s. */
+    private static Source hoppingSteps(int seed, double hop) {
+        java.util.Random r = new java.util.Random(seed);
+        double[] freqs = {900, 1250, 1600, 2000, 2400, 2850, 3300, 3800, 4300, 4900, 5500, 6200};
+        double[] level = {0.1};
+        long[] next = {0};
+        return n -> {
+            if (n >= next[0]) {
+                next[0] = n + (long) ((0.02 + r.nextDouble() * 0.28) * RATE);
+                level[0] = Math.pow(10, (-34 + r.nextDouble() * 26) / 20);
+            }
+            return level[0] * Math.sin(2 * Math.PI * freqs[(int) (n / (double) RATE / hop) % freqs.length] * n / RATE);
+        };
+    }
+
     /**
      * C-4: a verification that ends "external" backs the same tone off 4 s, then 8 s, ...
      * (cap 60 s); the global budget keeps muting <= 3 s within any 60 s; default policy
@@ -2650,7 +2732,8 @@ public final class AudioProcessorTest {
         for (int policy = 0; policy < 2; policy++) {
             FeedbackLoop loop = new FeedbackLoop(GAIN18, 480, 24);
             AudioProcessor p = loop.processor;
-            if (policy == 1) p.setMuteCancelPolicy(AudioProcessor.MUTE_CANCEL_RETRACT);
+            // Product default is RETRACT (lead 2026-12-24); policy 0 forces KEEP for the comparison.
+            if (policy == 0) p.setMuteCancelPolicy(AudioProcessor.MUTE_CANCEL_KEEP);
             boolean[] masked = {false};
             Source masker = n -> masked[0] ? 0.3 * Math.sin(2 * Math.PI * 3000 * n / RATE) : 0;
             long[] starts = new long[16];
@@ -2737,5 +2820,54 @@ public final class AudioProcessorTest {
                 + AudioProcessor.PROBE_WINDOW_SECONDS) * RATE), "M1: loud tone re-probed within about 1 s");
         require(deepest < AudioProcessor.DUCK_GAIN - 1e-3f, "M1: the re-probe after getting loud is -24 dB");
         requireNoFeedbackChange(rising.processor, "tone getting louder");
+    }
+
+    /**
+     * C4-c (advisor 2026-12-24) with the product default RETRACT: when a stop verification
+     * ends "external", the -6 dB of that confirmation is withdrawn (the cap returns to its
+     * value before the verification) and the -12 dB duck is released without a step: the
+     * duck rises by at most the D-3 one-pole step (tau 50 ms) per sample, the mute
+     * multiplier is already back to 1, and the makeup gain rises smoothly (no jump).
+     * Scenario: real howl (gain 18, 10 ms loop, S-b path) and an external 3 kHz tone that
+     * sounds exactly while a verification runs.
+     */
+    private static void testFeedbackExternalVerdictRetractsAndReleasesDuckSmoothly() {
+        FeedbackLoop loop = new FeedbackLoop(GAIN18, 480, 24);
+        AudioProcessor p = loop.processor;
+        boolean[] masked = {false};
+        Source masker = n -> masked[0] ? 0.3 * Math.sin(2 * Math.PI * 3000 * n / RATE) : 0;
+        int capBefore = Integer.MIN_VALUE;
+        double riseStep = 1 - Math.exp(-1.0 / (AudioProcessor.SMOOTH_RISE_SECONDS * RATE));
+        int checked = 0;
+        while (loop.n < 30L * RATE && checked == 0) {
+            loop.sample(masker);
+            boolean verifying = p.feedbackState() == AudioProcessor.FEEDBACK_VERIFY;
+            if (verifying && !masked[0]) capBefore = p.feedbackGainCapDb();
+            masked[0] = verifying;
+            if (p.feedbackVerifyExternalCount() > 0) {
+                require(p.feedbackGainCapDb() == capBefore,
+                        "RETRACT: cap after the external verdict " + p.feedbackGainCapDb() + " != before " + capBefore);
+                float prevDuck = p.duckGain(), prevGain = p.smoothedGain();
+                for (int i = 0; i < RATE / 2; i++) {
+                    loop.sample(SILENT);
+                    if (p.feedbackState() != AudioProcessor.FEEDBACK_IDLE) break; // a new probe may start
+                    float duck = p.duckGain(), gain = p.smoothedGain();
+                    require(duck >= prevDuck - 1e-7f, "C4-c: duck fell after the external verdict");
+                    require(duck - prevDuck <= (1 - prevDuck) * riseStep + 1e-6,
+                            "C4-c: duck step " + (duck - prevDuck) + " larger than the tau 50 ms rise");
+                    require(gain - prevGain <= Math.max(0, (Math.pow(10, 18 / 20.0) - prevGain)) * riseStep + 1e-5,
+                            "C4-c: makeup gain jumped after the retraction");
+                    if (i >= Math.round(AudioProcessor.MUTE_RAMP_SECONDS * RATE)) {
+                        require(p.muteGain() == 1f, "mute multiplier must be back to 1");
+                    }
+                    prevDuck = duck;
+                    prevGain = gain;
+                    checked++;
+                }
+            }
+        }
+        require(checked > 100, "an external verdict must have been reached and followed (" + checked + " samples)");
+        require(!p.feedbackStopRequested(), "a masked verification must not stop");
+        require(loop.maxAbs <= 8192, "hard ceiling exceeded");
     }
 }
