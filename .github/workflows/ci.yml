@@ -56,6 +56,12 @@ jobs:
           javac -encoding UTF-8 -d build/test-classes-limits app/src/main/java/com/clearear/ControlLimits.java app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/ControlLimitsMigrationTest.java
           java -cp build/test-classes-limits com.clearear.ControlLimitsMigrationTest
 
+      - name: 本次收音放大狀態測試（SessionGainState）
+        run: |
+          mkdir -p build/test-classes-session
+          javac -encoding UTF-8 -d build/test-classes-session app/src/main/java/com/clearear/SessionGainState.java app/src/main/java/com/clearear/ControlLimits.java app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/SessionGainStateTest.java
+          java -cp build/test-classes-session com.clearear.SessionGainStateTest
+
   build-release:
     name: assembleRelease（R8）
     runs-on: ubuntu-latest

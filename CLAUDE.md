@@ -38,4 +38,6 @@ Clear Ear：Android 聽力輔助實驗程式（Java、無第三方依賴、minSd
   `java -cp build/test-classes-buffer com.clearear.OutputBufferTunerTest`
   `javac -encoding UTF-8 -d build/test-classes-limits app/src/main/java/com/clearear/ControlLimits.java app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/ControlLimitsMigrationTest.java`
   `java -cp build/test-classes-limits com.clearear.ControlLimitsMigrationTest`
+  `javac -encoding UTF-8 -d build/test-classes-session app/src/main/java/com/clearear/SessionGainState.java app/src/main/java/com/clearear/ControlLimits.java app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/SessionGainStateTest.java`
+  `java -cp build/test-classes-session com.clearear.SessionGainStateTest`
 - 藍牙、路由時序、實際音量無法在模擬器驗證——報告中明列「需實機驗證」。
