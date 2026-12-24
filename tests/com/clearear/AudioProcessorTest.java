@@ -125,6 +125,7 @@ public final class AudioProcessorTest {
         testFeedbackMuteVerifyExternalBacksOffAndBudget();
         testFeedbackAllReprobesBackOffAndLoudResets();
         testFeedbackExternalVerdictRetractsAndReleasesDuckSmoothly();
+        testFeedbackFrequencyMemoryOffByDefaultAndCutsAlarmDucking();
         System.out.println("AudioProcessor tests passed");
     }
 
@@ -2869,5 +2870,49 @@ public final class AudioProcessorTest {
         require(checked > 100, "an external verdict must have been reached and followed (" + checked + " samples)");
         require(!p.feedbackStopRequested(), "a masked verification must not stop");
         require(loop.maxAbs <= 8192, "hard ceiling exceeded");
+    }
+
+    /**
+     * Section 0.5.2 candidate 1 (frequency memory), OFF by default pending a ruling. Off:
+     * every T3 beep is probed as in v0.3 (>= 40 of the 45 beeps in 60 s). Enabled (10 s, test
+     * hook): only the first beep is probed, the alarm is attenuated by >= 6 dB for at most
+     * 10 % of its on-time (advisor target), nothing is counted or stopped; <= 8192.
+     */
+    private static void testFeedbackFrequencyMemoryOffByDefaultAndCutsAlarmDucking() {
+        require(!AudioProcessor.FREQ_MEMORY_ENABLED, "frequency memory must stay off until ruled on");
+        Source t3 = n -> {
+            double c = (n / (double) RATE) % 4.0;
+            return c < 3.0 && c % 1.0 < 0.5 ? 0.1 * Math.sin(2 * Math.PI * 3000 * n / RATE) : 0;
+        };
+        for (int enabled = 0; enabled < 2; enabled++) {
+            FeedbackLoop loop = new FeedbackLoop(GAIN12, 480, -100);
+            loop.pathOn = false;
+            if (enabled == 1) loop.processor.setFrequencyMemorySeconds(AudioProcessor.FREQ_MEMORY_SECONDS);
+            long on = 0, attenuated = 0;
+            float gain12 = (float) Math.pow(10, 12 / 20.0);
+            while (loop.n < 60L * RATE) {
+                long start = loop.n;
+                loop.block(t3);
+                double c = (start / (double) RATE) % 4.0;
+                if (c < 3.0 && c % 1.0 < 0.5) {
+                    on++;
+                    AudioProcessor p = loop.processor;
+                    double factor = p.duckGain() * p.muteGain() * (p.smoothedGain() / gain12);
+                    if (factor < Math.pow(10, -6 / 20.0)) attenuated++;
+                }
+            }
+            AudioProcessor p = loop.processor;
+            requireNoFeedbackChange(p, "T3 alarm, memory " + (enabled == 1 ? "on" : "off"));
+            require(loop.maxAbs <= 8192, "hard ceiling exceeded");
+            double share = 100.0 * attenuated / on;
+            if (enabled == 0) {
+                require(p.feedbackProbeCount() >= 40, "memory off: every beep (45 in 60 s) is probed (" + p.feedbackProbeCount() + ")");
+            } else {
+                require(p.feedbackProbeCount() <= 2, "memory on: only the first beep is probed (" + p.feedbackProbeCount() + ")");
+                require(share <= 10.0, "memory on: alarm attenuated >= 6 dB for " + share + " % of its on-time");
+            }
+            System.out.println("  T3 3 kHz alarm 60 s, frequency memory " + (enabled == 1 ? "on" : "off") + ": probes "
+                    + p.feedbackProbeCount() + ", >= 6 dB for " + Math.round(share * 10) / 10.0 + " % of on-time");
+        }
     }
 }

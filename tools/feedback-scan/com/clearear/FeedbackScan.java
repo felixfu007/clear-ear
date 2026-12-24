@@ -24,6 +24,10 @@ public final class FeedbackScan {
     static final double TRIM = Math.pow(10, -3 / 20.0);
     /** -1 = processor default (RETRACT); 0 KEEP, 1 RETRACT, 2 NO_ACCUMULATE (v0.5 only). */
     static int policy = -1;
+    /** Frequency memory seconds for v0.5 sweeps (NaN = processor default). */
+    static float memory = Float.NaN;
+    /** First-probe depth dB for candidate 2 (NaN = processor default 12). */
+    static float firstProbeDepth = Float.NaN;
     static boolean ALL = Boolean.getBoolean("all");
 
     interface Source {
@@ -88,6 +92,22 @@ public final class FeedbackScan {
             double processorGain = Math.pow(10, Math.max(0, Math.min(cap, controls.gainDb)) / 20.0);
             g = Math.pow(10, excessDb / 20.0) / (processorGain * TRIM);
             gainLinear = (float) processorGain;
+            if (!Float.isNaN(FeedbackScan.firstProbeDepth)) {
+                try {
+                    Method m = AudioProcessor.class.getDeclaredMethod("setFirstProbeDepthDb", float.class);
+                    m.invoke(p, FeedbackScan.firstProbeDepth);
+                } catch (ReflectiveOperationException e) {
+                    throw new IllegalStateException("first-probe depth needs the candidate-2 hook", e);
+                }
+            }
+            if (!Float.isNaN(memory)) {
+                try {
+                    Method m = AudioProcessor.class.getDeclaredMethod("setFrequencyMemorySeconds", float.class);
+                    m.invoke(p, memory);
+                } catch (ReflectiveOperationException e) {
+                    throw new IllegalStateException("memory needs v0.5 with frequency memory", e);
+                }
+            }
             if (policy >= 0) {
                 try {
                     Method m = AudioProcessor.class.getDeclaredMethod("setMuteCancelPolicy", int.class);
@@ -731,10 +751,54 @@ public final class FeedbackScan {
         }
     }
 
+    /**
+     * Candidate-1 worst case (lead 2026-12-24, item d): a T3 alarm at 3 kHz plays for 8 s
+     * with no acoustic path (judged external, remembered), then stops while a 3 kHz howl
+     * path opens. Reports, after the switch, time to the first confirmation, to the stop
+     * and the exposure within 30 s.
+     */
+    static void alarmHowl() {
+        List<String> lines = Collections.synchronizedList(new ArrayList<>());
+        List<Double> confirm = Collections.synchronizedList(new ArrayList<>());
+        List<Double> exposure = Collections.synchronizedList(new ArrayList<>());
+        List<Object[]> cases = new ArrayList<>();
+        for (double q : new double[] {5, 15}) for (int ms : new int[] {5, 100, 200})
+            for (float gain : new float[] {12, 18}) for (double x : new double[] {8, 16}) cases.add(new Object[] {q, ms, gain, x});
+        IntStream.range(0, cases.size()).parallel().forEach(i -> {
+            Object[] c = cases.get(i);
+            Loop loop = new Loop(controls((Float) c[2], 0), (Integer) c[1] * RATE / 1000, (Double) c[3], (Double) c[0]);
+            loop.pathOn = false;
+            Source alarm = n -> { double t = n / (double) RATE; double cy = t % 4.0; return cy < 3.0 && cy % 1.0 < 0.5 ? 0.1 * sine(3000, n) : 0; };
+            loop.run(alarm, 8);
+            long switchAt = loop.n, exposedBefore = loop.exposedSamples;
+            loop.pathOn = true;
+            long firstConfirm = -1;
+            while (loop.n < switchAt + 30L * RATE && !loop.p.feedbackStopRequested()) {
+                loop.block(SILENT);
+                int st = loop.p.feedbackState();
+                if (firstConfirm < 0 && (st == 2 || st == 4 || loop.p.feedbackStopRequested())) firstConfirm = loop.n;
+            }
+            double conf = firstConfirm < 0 ? Double.NaN : (firstConfirm - switchAt) / (double) RATE;
+            double exp = (loop.exposedSamples - exposedBefore) / (double) RATE;
+            if (!Double.isNaN(conf)) confirm.add(conf);
+            exposure.add(exp);
+            lines.add(String.format(Locale.ROOT, "  Q%.0f loop %d ms gain %.0f X %.0f: first confirmation %.2f s, stop %s at %.2f s, exposure %.2f s, suppressed %s",
+                    c[0], c[1], c[2], c[3], conf, loop.p.feedbackStopRequested(),
+                    loop.stopAt < 0 ? Double.NaN : (loop.stopAt - switchAt) / (double) RATE, exp, view(loop.p, "feedbackMemorySuppressedCount")));
+        });
+        Collections.sort(lines);
+        lines.forEach(System.out::println);
+        System.out.printf(Locale.ROOT, "alarm then howl (%d cases): first confirmation after switch median %.2f p90 %.2f max %.2f s (never %d); exposure median %.2f p90 %.2f max %.2f s%n",
+                cases.size(), pct(confirm, 50), pct(confirm, 90), pct(confirm, 100), cases.size() - confirm.size(),
+                pct(exposure, 50), pct(exposure, 90), pct(exposure, 100));
+    }
+
     public static void main(String[] args) {
         String mode = args.length > 0 ? args[0] : "pos";
         for (String a : args) {
             if (a.equals("keep")) policy = 0;
+            if (a.startsWith("mem=")) memory = Float.parseFloat(a.substring(4));
+            if (a.startsWith("first=")) firstProbeDepth = Float.parseFloat(a.substring(6));
             if (a.equals("retract")) policy = 1;
             if (a.equals("noacc")) policy = 2;
         }
@@ -743,10 +807,11 @@ public final class FeedbackScan {
             case "pos": positive(Double.parseDouble(args.length > 1 && !args[1].matches("[a-z]+") ? args[1] : "30")); break;
             case "must": mustStop(Double.parseDouble(args.length > 1 && !args[1].matches("[a-z]+") ? args[1] : "15")); break;
             case "neg": negative(args.length > 1 && !args[1].matches("[a-z]+") ? Double.parseDouble(args[1]) : 30,
-                    args.length > 2 && !args[2].matches("keep|retract|noacc") ? args[2] : null); break;
+                    args.length > 2 && !args[2].matches("keep|retract|noacc|mem=.*|first=.*") ? args[2] : null); break;
             case "old": old(); break;
             case "masked": masked(90); break;
             case "duty": duty(); break;
+            case "alarmhowl": alarmHowl(); break;
             case "alarm": alarm(args.length > 1 ? Double.parseDouble(args[1]) : 120); break;
             case "hop": hop(Double.parseDouble(args[1]), Integer.parseInt(args[2]), Float.parseFloat(args[3]), Double.parseDouble(args[4]), Integer.parseInt(args[5])); break;
             case "trace": trace(Float.parseFloat(args[1]), Float.parseFloat(args[2]), Integer.parseInt(args[3]),

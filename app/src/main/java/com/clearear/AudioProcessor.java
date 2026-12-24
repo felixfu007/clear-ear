@@ -231,6 +231,32 @@ final class AudioProcessor {
     static final int MUTE_CANCEL_RETRACT = 1;
     static final int MUTE_CANCEL_NO_ACCUMULATE = 2;
 
+    // ---- v0.5 frequency memory (proposal section 0.5.2; lead 2026-12-24, candidate 1) ----
+    /**
+     * After an "external" verdict the frequency (+-2 bins) is remembered; a new onset there
+     * is not probed (no -12 dB duck) while remembered. The memory clears after the
+     * frequency has been absent this long (covers the T4 CO alarm's ~5 s pause).
+     */
+    static final float FREQ_MEMORY_SECONDS = 10f;
+    /**
+     * OFF pending the lead's / user's ruling (proposal section 0.5.2): enabled it cuts the
+     * T3 / T4 alarm attenuation from 79 % / 94 % to about 1 % / 2 %, but in the JVM scans it
+     * produced 1 false stop (200 seeds x 180 s, 1.5 s hopping steps) and 1 false
+     * confirmation in the v0.3 reverberation matrix, and it delays the confirmation of a
+     * howl that starts right after an external alarm at the same frequency.
+     */
+    static final boolean FREQ_MEMORY_ENABLED = false;
+    /** Fixed number of remembered frequencies (allocated in the constructor). */
+    static final int FREQ_MEMORY_SLOTS = 4;
+    /**
+     * Safety escape: a remembered frequency present (candidate) for at least this share of
+     * recent time (one-pole average, tau FREQ_PRESENCE_TAU_SECONDS) is probed as before.
+     * A continuous howl reaches it in about 0.76 s; a 0.5 s on / 0.5 s off alarm peaks at
+     * about 0.78, a 100 ms beep far lower.
+     */
+    static final float FREQ_PRESENCE_ESCAPE = 0.85f;
+    static final float FREQ_PRESENCE_TAU_SECONDS = 0.4f;
+
     /**
      * Immutable control snapshot published by the UI. Values are stored as given;
      * {@link #process} clamps them when applying: gain to [0, GAIN_MAX_DB] (or
@@ -421,6 +447,15 @@ final class AudioProcessor {
     private int verifyCount;
     private int verifyExternalCount;
     private long mutedSamples;
+    // Frequency memory (audio thread only).
+    private final int[] memBin = new int[FREQ_MEMORY_SLOTS];
+    private final long[] memLastSeen = new long[FREQ_MEMORY_SLOTS];
+    private final float[] memPresence = new float[FREQ_MEMORY_SLOTS];
+    private final float memAlpha;
+    private long memorySamples;
+    private int memorySuppressed;
+    /** First-probe depth in dB (positive); test / harness hook for candidate 2 (default -DUCK_DB). */
+    private float firstProbeDepthDb = -DUCK_DB;
 
     /**
      * Processor WITHOUT feedback detection (duck stays 1, never stops): the pre-#13-step-3
@@ -486,6 +521,9 @@ final class AudioProcessor {
         armSamples = Math.round(ARM_SECONDS * (double) sampleRate);
         preWaitSamples = Math.round(PRE_WAIT_SECONDS * (double) sampleRate);
         muteWindow = new short[(int) (budgetWindowSamples / detector.hop)];
+        java.util.Arrays.fill(memBin, -1);
+        memAlpha = (float) (1 - Math.exp(-detector.hop / (FREQ_PRESENCE_TAU_SECONDS * (double) sampleRate)));
+        memorySamples = FREQ_MEMORY_ENABLED ? Math.round(FREQ_MEMORY_SECONDS * (double) sampleRate) : 0;
     }
 
     /**
@@ -672,6 +710,17 @@ final class AudioProcessor {
             }
         }
         if (armedBin >= 0 && clock >= armedUntil && feedbackState != FEEDBACK_VERIFY) disarm();
+        // Frequency memory: presence average per slot; clear after FREQ_MEMORY_SECONDS absent.
+        for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
+            if (memBin[i] < 0) continue;
+            boolean present = candidate && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE;
+            memPresence[i] += ((present ? 1f : 0f) - memPresence[i]) * memAlpha;
+            if (present) {
+                memLastSeen[i] = clock;
+            } else if (clock - memLastSeen[i] >= memorySamples) {
+                memBin[i] = -1;
+            }
+        }
         switch (feedbackState) {
             case FEEDBACK_IDLE:
                 if (judged && armedBin >= 0 && Math.abs(bin - armedBin) <= LOCK_BIN_TOLERANCE
@@ -705,6 +754,13 @@ final class AudioProcessor {
                     reprobeBin = -1;
                     reprobeFailures = 0;
                 }
+                if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)
+                        && rememberedQuiet(bin)) {
+                    // Frequency memory: a new onset of a recently external frequency that is
+                    // not (yet) persistently present: no probe, no duck.
+                    memorySuppressed++;
+                    break;
+                }
                 if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)) {
                     boolean reprobe = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE;
                     if (!reprobe) reprobeFailures = 0;
@@ -713,7 +769,7 @@ final class AudioProcessor {
                     reprobeBin = -1;
                     feedbackState = FEEDBACK_PROBE;
                     trackBin = bin;
-                    probeDepthDb = probeDeep ? -DUCK_REPROBE_DB : -DUCK_DB;
+                    probeDepthDb = probeDeep ? -DUCK_REPROBE_DB : firstProbeDepthDb;
                     // Probe level record: PRE_FRAMES detection frames before, then s = 0 here.
                     for (int back = 1; back <= PRE_FRAMES; back++) {
                         probeLevels[PRE_FRAMES - back] = d.historyLevelDb(back);
@@ -723,7 +779,7 @@ final class AudioProcessor {
                     probeStart = clock;
                     probeStartFrame = frameIndex;
                     duckRampUp = false;
-                    setDuckFloor(probeDeep ? DUCK_REPROBE_GAIN : DUCK_GAIN);
+                    setDuckFloor(probeDeep ? DUCK_REPROBE_GAIN : (float) Math.pow(10, -firstProbeDepthDb / 20));
                     duckDown = true;
                     probeCount++;
                 }
@@ -890,7 +946,50 @@ final class AudioProcessor {
      * without a candidate near it) resets it. v0.5: a stop verification that ends
      * "external" and an S-a release also end here (same tone lock and back-off).
      */
+    /** True if {@code bin} is remembered as external and not persistently present. */
+    private boolean rememberedQuiet(int bin) {
+        for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
+            if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) {
+                return memPresence[i] < FREQ_PRESENCE_ESCAPE;
+            }
+        }
+        return false;
+    }
+
+    /** Remembers {@code bin} as external (refreshes a matching slot, else the oldest). */
+    private void remember(int bin) {
+        if (memorySamples <= 0 || bin < 0) return;
+        int slot = -1;
+        for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
+            if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            slot = 0;
+            for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
+                if (memBin[i] < 0) {
+                    slot = i;
+                    break;
+                }
+                if (memLastSeen[i] < memLastSeen[slot]) slot = i;
+            }
+            memPresence[slot] = 0f;
+        }
+        memBin[slot] = bin;
+        memLastSeen[slot] = clock;
+    }
+
+    /** A confirmation on {@code bin}: it is feedback, so forget it as external. */
+    private void forget(int bin) {
+        for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
+            if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) memBin[i] = -1;
+        }
+    }
+
     private void probeExternal() {
+        remember(trackBin);
         feedbackState = FEEDBACK_IDLE;
         duckDown = false;
         duckRampUp = false;
@@ -911,6 +1010,7 @@ final class AudioProcessor {
      * the mute verification. Otherwise: count and cap the makeup gain 6 dB lower.
      */
     private void confirm() {
+        forget(trackBin);
         int cause = STOP_NONE;
         if (confirmOlder >= 0 && clock - confirmOlder <= repeatWindowSamples) {
             cause = STOP_REPEATED;
@@ -1421,6 +1521,25 @@ final class AudioProcessor {
     /** Loop delay D^ (analysis frames) measured by the latest DOWN stage. */
     int feedbackLoopDelayFrames() {
         return (int) loopDelay;
+    }
+
+    /** Onsets not probed because their frequency was remembered as external. */
+    int feedbackMemorySuppressedCount() {
+        return memorySuppressed;
+    }
+
+    /**
+     * TEST / HARNESS ONLY (AudioEngine never calls it): frequency memory length in seconds
+     * (0 = off) for parameter sweeps. Default FREQ_MEMORY_SECONDS.
+     */
+    void setFrequencyMemorySeconds(float seconds) {
+        memorySamples = Math.round(Math.max(0f, seconds) * (double) sampleRate);
+        if (memorySamples <= 0) java.util.Arrays.fill(memBin, -1);
+    }
+
+    /** TEST / HARNESS ONLY (candidate 2 evaluation): first -12 dB probe depth, positive dB. */
+    void setFirstProbeDepthDb(float db) {
+        firstProbeDepthDb = db;
     }
 
     /** Current mute multiplier (1 when not muting). */
