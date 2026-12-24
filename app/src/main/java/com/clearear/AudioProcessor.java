@@ -33,6 +33,16 @@ package com.clearear;
  * is external (also any natural decay, fade or reverberant tail): the duck recovers
  * and nothing is reduced, counted or stopped. Everything runs on the
  * audio thread; no allocation, no locks, no extra buffering (0 ms added latency).
+ *
+ * <p>v0.5 stop verification (proposal section 0.5): S-a / S-b / S-c no longer stop at
+ * once. The stop needs a mute probe: the output is muted (5 ms raised-cosine ramps) for
+ * D^ + 40 ms, restored to at most the confirmed level for D^ + 40 ms and muted again
+ * (advisor C-1..C-3). With no output, no loop signal can reach the microphone between
+ * D^ and the end of the mute + D^, however saturated or fast-growing the feedback is;
+ * anything still there is external and cancels the stop (C-4 back-off). A tone that
+ * dips by itself in the 100 ms before (amplitude-modulated alarms, ringers) is never
+ * muted at all. The mute multiplier lies in [0, 1] before the final clip: only ever
+ * quieter; the +-0.25 FS clip is unchanged.
  */
 final class AudioProcessor {
     /** Largest makeup gain accepted by {@link #process} in normal mode. */
@@ -167,6 +177,55 @@ final class AudioProcessor {
     static final int FEEDBACK_CONFIRMED = 2;
     /** Second probe stage: duck partly reopened, waiting for the timed rise. */
     static final int FEEDBACK_PROBE_RELEASE = 3;
+    /** v0.5: stop verification by mute probe running (mute / restore / mute). */
+    static final int FEEDBACK_VERIFY = 4;
+
+    // ---- v0.5 stop verification by mute probe (proposal section 0.5; advisor C-1..C-7) ----
+    /**
+     * C-1: each mute segment (and the restore segment between the two mutes) lasts
+     * D^ + this. During a mute no loop signal can reach the microphone from D^ until the
+     * end of the mute + D^, whatever the loop gain (saturated or growing feedback alike).
+     */
+    static final float MUTE_EXTRA_SECONDS = 0.040f;
+    /** C-1: absolute upper bound of one mute / restore segment. */
+    static final float MUTE_MAX_SECONDS = 0.400f;
+    /** C-3: raised-cosine ramp into and out of every mute (no hard cut). */
+    static final float MUTE_RAMP_SECONDS = 0.005f;
+    /**
+     * A frame counts as "silent" when the tracked bin is at least this far below its
+     * level at the start of the mute, or is no longer tonal. Needs device tuning (a real
+     * room's reverberant tail lies about the direct-to-reverberant ratio below).
+     */
+    static final float MUTE_DROP_DB = 15f;
+    /**
+     * Pre-window: the tracked tone must not have dipped by this much (fall from an
+     * earlier frame in the window) during the PRE_WINDOW_FRAMES frames before the
+     * verification. Any amplitude modulation >= 10 Hz with >= 10 dB dips shows a dip in
+     * 100 ms, so such an external tone is never even muted.
+     */
+    static final float PRE_DIP_DB = 10f;
+    /** Pre-window length: 20 frames = 100 ms (one period of any modulation >= 10 Hz). */
+    static final int PRE_WINDOW_FRAMES = 20;
+    /** S-a waits at most this long for a steady pre-window, then releases (no stop). */
+    static final float PRE_WAIT_SECONDS = 1.0f;
+    /**
+     * After a verification ended "gone" (the tone vanished exactly at D^ and did not
+     * come back under the restore level), the stop stays armed this long: the next
+     * detection of the same tone runs a second verification at once.
+     */
+    static final float ARM_SECONDS = 60f;
+    /** C-4: back-off after an "external" verdict: starts at 4 s, doubles, cap 60 s. */
+    static final float MUTE_BACKOFF_MIN_SECONDS = 4f;
+    static final float MUTE_BACKOFF_MAX_SECONDS = 60f;
+    /** C-4: the back-off resets when the tone (+-2 bins) has been absent this long. */
+    static final float MUTE_BACKOFF_RESET_SECONDS = 1f;
+    /** C-4: global budget: muted time within any MUTE_BUDGET_WINDOW_SECONDS. */
+    static final float MUTE_BUDGET_SECONDS = 3f;
+    static final float MUTE_BUDGET_WINDOW_SECONDS = 60f;
+    /** Policy for the -6 dB of a confirmation whose stop verification said "external". */
+    static final int MUTE_CANCEL_KEEP = 0;
+    static final int MUTE_CANCEL_RETRACT = 1;
+    static final int MUTE_CANCEL_NO_ACCUMULATE = 2;
 
     /**
      * Immutable control snapshot published by the UI. Values are stored as given;
@@ -298,6 +357,61 @@ final class AudioProcessor {
     private boolean stopRequested;
     private int stopCause = STOP_NONE;
 
+    // v0.5 stop verification (audio thread only).
+    /** Per analysis frame: candidate bin (-1 if none), peak level, band mean level. */
+    private final int[] histBin;
+    private final float[] histPeak;
+    private final float[] histMean;
+    private long frameIndex = -1;
+    private long probeStartFrame;
+    /** Raised-cosine mute ramp, 1 -> 0 over MUTE_RAMP_SECONDS (computed once). */
+    private final float[] muteRamp;
+    private int mutePos;
+    private boolean muted;
+    private final int muteExtraFrames;
+    private final int muteMaxFrames;
+    private int verifyFrame;
+    private int verifyLag;
+    private int verifySegment;
+    private int verifyMute2;
+    private boolean verifyPhase2;
+    private float verifyRef;
+    private int verifyCause = STOP_NONE;
+    private boolean verifyAfterGone;
+    /** S-b / S-c confirmation not yet counted (counted unless the stop happens). */
+    private boolean pendingEvent;
+    /** C-2: makeup gain clamp while a S-b / S-c confirmation is pending (-1 = none). */
+    private int verifyCapDb = -1;
+    private int armedBin = -1;
+    private long armedUntil;
+    private int armedCause = STOP_NONE;
+    private int armedLag;
+    private boolean armedGone;
+    private long persistentSince = -1;
+    // C-4 back-off (one tone) and global budget.
+    private int backoffBin = -1;
+    private long backoffUntil;
+    private long backoffLastSeen;
+    private int backoffExponent;
+    private final long[] budgetStart = new long[8];
+    private final long[] budgetLength = new long[8];
+    private int budgetPos;
+    private final long backoffMinSamples;
+    private final long backoffMaxSamples;
+    private final long backoffResetSamples;
+    private final long budgetSamples;
+    private final long budgetWindowSamples;
+    private final long armSamples;
+    private final long preWaitSamples;
+    private int cancelPolicy = MUTE_CANCEL_KEEP;
+    private int prevCapDb = -1;
+    private boolean prevCapActive;
+    /** Clamped snapshot makeup gain before any feedback cap (dB). */
+    private float snapshotGainDb;
+    private int verifyCount;
+    private int verifyExternalCount;
+    private long mutedSamples;
+
     /**
      * Processor WITHOUT feedback detection (duck stays 1, never stops): the pre-#13-step-3
      * behaviour, kept for the JVM reference tests that measure exact steady-tone levels.
@@ -339,6 +453,29 @@ final class AudioProcessor {
                 (STOP_PERSISTENT_SECONDS + LOOP_ALLOWANCE_SECONDS) * (double) sampleRate);
         repeatWindowSamples = Math.round(STOP_REPEAT_WINDOW_SECONDS * (double) sampleRate);
         reprobeSamples = Math.round(REPROBE_SECONDS * (double) sampleRate);
+        int histFrames = PRE_WINDOW_FRAMES + probeLevels.length + 8;
+        histBin = new int[histFrames];
+        histPeak = new float[histFrames];
+        histMean = new float[histFrames];
+        java.util.Arrays.fill(histBin, -1);
+        java.util.Arrays.fill(histPeak, -200f);
+        java.util.Arrays.fill(histMean, -200f);
+        int muteRampSamples = Math.max(1, Math.round(MUTE_RAMP_SECONDS * sampleRate));
+        muteRamp = new float[muteRampSamples + 1];
+        for (int i = 0; i <= muteRampSamples; i++) {
+            muteRamp[i] = (float) (0.5 * (1 + Math.cos(Math.PI * i / muteRampSamples)));
+        }
+        muteRamp[muteRampSamples] = 0f;
+        muteExtraFrames = (int) Math.round(MUTE_EXTRA_SECONDS * (double) sampleRate / detector.hop);
+        muteMaxFrames = (int) Math.floor(MUTE_MAX_SECONDS * (double) sampleRate / detector.hop);
+        backoffMinSamples = Math.round(MUTE_BACKOFF_MIN_SECONDS * (double) sampleRate);
+        backoffMaxSamples = Math.round(MUTE_BACKOFF_MAX_SECONDS * (double) sampleRate);
+        backoffResetSamples = Math.round(MUTE_BACKOFF_RESET_SECONDS * (double) sampleRate);
+        budgetSamples = Math.round(MUTE_BUDGET_SECONDS * (double) sampleRate);
+        budgetWindowSamples = Math.round(MUTE_BUDGET_WINDOW_SECONDS * (double) sampleRate);
+        armSamples = Math.round(ARM_SECONDS * (double) sampleRate);
+        preWaitSamples = Math.round(PRE_WAIT_SECONDS * (double) sampleRate);
+        java.util.Arrays.fill(budgetStart, Long.MIN_VALUE / 2);
     }
 
     /**
@@ -400,6 +537,7 @@ final class AudioProcessor {
         high.target = clampDb(controls.highDb, -EQ_LIMIT_DB, EQ_LIMIT_DB);
         float gainLimit = controls.conservative ? GAIN_MAX_CONSERVATIVE_DB : GAIN_MAX_DB;
         float gainDb = clampDb(controls.gainDb, 0f, gainLimit);
+        snapshotGainDb = gainDb;
         if (capActive) {
             // Feedback cap: a snapshot at or below the cap means the UI (or the user)
             // adopted it, so the cap is released; anything above stays at the cap.
@@ -409,6 +547,8 @@ final class AudioProcessor {
                 gainDb = capDb;
             }
         }
+        // C-2: while a S-b / S-c confirmation is being verified, its pending -6 dB applies.
+        if (verifyCapDb >= 0) gainDb = Math.min(gainDb, verifyCapDb);
         gainTargetDb = gainDb;
         gainTarget = (float) Math.pow(10, gainDb / 20);
         float balance = clampDb(controls.balanceDb, -BALANCE_LIMIT_DB, BALANCE_LIMIT_DB);
@@ -429,7 +569,7 @@ final class AudioProcessor {
             // while smoothing: e.g. turning conservative mode on drops 18 dB to 12 dB
             // at once (only ever quieter). Gain targets never exceed their cap.
             gain = Math.min(gain, (float) Math.pow(10, gainLimit / 20));
-            if (capActive) gain = Math.min(gain, gainTarget);
+            if (capActive || verifyCapDb >= 0) gain = Math.min(gain, gainTarget);
             eqMoving = true;
             eqCountdown = 0;
         }
@@ -476,7 +616,15 @@ final class AudioProcessor {
         } else {
             duck = Math.min(1f, approach(duck, 1f, riseStep, fallStep, GAIN_SNAP));
         }
-        return value * duck;
+        // v0.5 mute probe (C-3: raised-cosine ramp, never a hard cut). The multiplier is
+        // a table value in [0, 1]: only ever quieter; 1 exactly when not muting.
+        if (muted) {
+            if (mutePos < muteRamp.length - 1) mutePos++;
+            mutedSamples++;
+        } else if (mutePos > 0) {
+            mutePos--;
+        }
+        return value * duck * muteRamp[mutePos];
     }
 
     private static final float COMPRESSOR_THRESHOLD = 0.1259f;
@@ -490,8 +638,32 @@ final class AudioProcessor {
                 && d.peakLevelDb() >= FeedbackDetector.INPUT_GATE_DB
                 && d.peakLevelDb() + outputOffsetDb(bin) >= FeedbackDetector.OUTPUT_GATE_DB;
         boolean judged = d.track(candidate, bin);
+        // v0.5: per-frame history (candidate bin, peak, band mean) for the pre-window.
+        frameIndex++;
+        int h = (int) (frameIndex % histBin.length);
+        histBin[h] = candidate ? bin : -1;
+        histPeak[h] = d.peakLevelDb();
+        histMean[h] = d.meanLevelDb();
+        // C-4: the back-off of one tone resets after it has been absent for 1 s.
+        if (backoffBin >= 0) {
+            if (candidate && Math.abs(bin - backoffBin) <= LOCK_BIN_TOLERANCE) {
+                backoffLastSeen = clock;
+            } else if (clock - backoffLastSeen >= backoffResetSamples) {
+                backoffBin = -1;
+                backoffExponent = 0;
+            }
+        }
+        if (armedBin >= 0 && clock >= armedUntil && feedbackState != FEEDBACK_VERIFY) disarm();
         switch (feedbackState) {
             case FEEDBACK_IDLE:
+                if (judged && armedBin >= 0 && Math.abs(bin - armedBin) <= LOCK_BIN_TOLERANCE
+                        && verificationAllowed(bin, armedLag) && preWindowSteady(bin, frameIndex, armedLag)) {
+                    // Armed stop (after a "gone" verification, or a S-b / S-c that waited
+                    // for a steady pre-window): verify at once, no new probe.
+                    trackBin = bin;
+                    startVerification(armedCause, armedLag, armedGone);
+                    break;
+                }
                 if (lockBin >= 0) {
                     boolean nearLock = candidate && Math.abs(bin - lockBin) <= LOCK_BIN_TOLERANCE;
                     lockMisses = nearLock ? 0 : lockMisses + 1;
@@ -526,6 +698,7 @@ final class AudioProcessor {
                     probeLevels[PRE_FRAMES] = d.binLevelDb(bin);
                     probeFrames = 1;
                     probeStart = clock;
+                    probeStartFrame = frameIndex;
                     duckRampUp = false;
                     setDuckFloor(probeDeep ? DUCK_REPROBE_GAIN : DUCK_GAIN);
                     duckDown = true;
@@ -602,15 +775,33 @@ final class AudioProcessor {
                 }
                 break;
             }
+            case FEEDBACK_VERIFY:
+                verifyStep(d);
+                break;
             default: // FEEDBACK_CONFIRMED
                 // NIT1: only detections of the confirmed tone extend the hold / count for S-a.
                 if (judged && Math.abs(bin - trackBin) <= LOCK_BIN_TOLERANCE) {
                     holdUntil = clock + holdSamples;
                     duckDown = true;
-                    // S-a: detected without any gap >= the hold since the confirmation
-                    // (a gap would have ended this state), i.e. the duck never started to
-                    // recover, and still detected 0.5 s + loop allowance later.
-                    if (clock - confirmTime >= persistentStopSamples) requestStop(STOP_PERSISTENT);
+                    if (armedBin >= 0 && Math.abs(bin - armedBin) <= LOCK_BIN_TOLERANCE
+                            && verificationAllowed(bin, armedLag) && preWindowSteady(bin, frameIndex, armedLag)) {
+                        startVerification(armedCause, armedLag, armedGone);
+                    } else if (clock - confirmTime >= persistentStopSamples) {
+                        // S-a condition: detected without any gap >= the hold since the
+                        // confirmation and still detected 0.5 s + loop allowance later.
+                        // v0.5: the stop needs the mute verification (only after a steady
+                        // 100 ms pre-window, outside the C-4 back-off and budget).
+                        if (persistentSince < 0) persistentSince = clock;
+                        if (verificationAllowed(trackBin, (int) loopDelay) && preWindowSteady(trackBin, frameIndex, (int) loopDelay)) {
+                            startVerification(STOP_PERSISTENT, (int) loopDelay, false);
+                        } else if (clock - persistentSince >= preWaitSamples && !pendingEvent
+                                && armedBin < 0) {
+                            // Self-modulated (or backed-off) tone: no stop; let the duck
+                            // recover so an alarm stays audible.
+                            probeDeep = false;
+                            probeExternal();
+                        }
+                    }
                 } else if (clock >= holdUntil) {
                     // Hold over: recover (tau 50 ms) towards 1; the gain cap stays. A later
                     // detection starts a new PROBE and, if confirmed, a new event.
@@ -677,28 +868,314 @@ final class AudioProcessor {
         externalCount++;
     }
 
-    /** Confirmed feedback: count, check S-b / S-c, else cap the makeup gain 6 dB lower. */
+    /**
+     * Confirmed feedback. S-b (third confirmation within 60 s), S-c (makeup gain already
+     * 0 dB) or a confirmation of an armed tone no longer stop at once (v0.5): the
+     * confirmation becomes pending (its -6 dB applies as a clamp, C-2) and the stop needs
+     * the mute verification. Otherwise: count and cap the makeup gain 6 dB lower.
+     */
     private void confirm() {
+        int cause = STOP_NONE;
         if (confirmOlder >= 0 && clock - confirmOlder <= repeatWindowSamples) {
-            requestStop(STOP_REPEATED);
+            cause = STOP_REPEATED;
+        } else if (gainTargetDb <= 1e-3f) {
+            cause = STOP_GAIN_ZERO;
+        }
+        boolean armedTone = armedBin >= 0 && Math.abs(trackBin - armedBin) <= LOCK_BIN_TOLERANCE;
+        if (cause == STOP_NONE && armedTone) cause = armedCause;
+        if (cause != STOP_NONE && (pendingEvent || verificationAllowed(trackBin, (int) loopDelay))) {
+            if (!pendingEvent) {
+                pendingEvent = true;
+                verifyCapDb = Math.max(0, (int) Math.floor(gainTargetDb - FEEDBACK_GAIN_STEP_DB + 1e-3f));
+                recomputeGainTarget();
+            }
+            boolean gone = armedTone && armedGone;
+            enterHold();
+            if (verificationAllowed(trackBin, (int) loopDelay) && preWindowSteady(trackBin, probeStartFrame, (int) loopDelay)) {
+                startVerification(cause, (int) loopDelay, gone);
+            } else {
+                arm(cause, (int) loopDelay, gone);
+            }
             return;
         }
-        if (gainTargetDb <= 1e-3f) {
-            requestStop(STOP_GAIN_ZERO);
-            return;
-        }
+        // C-4 back-off / budget blocks the verification: a normal event (reviewer (3): a
+        // cancelled S-b / S-c still takes its -6 dB).
+        countEvent();
+        enterHold();
+    }
+
+    /** Counts a confirmed event and caps the makeup gain 6 dB lower (policy permitting). */
+    private void countEvent() {
+        prevCapDb = capDb;
+        prevCapActive = capActive;
         confirmOlder = confirmNewer;
         confirmNewer = clock;
         eventCount++;
+        if (cancelPolicy == MUTE_CANCEL_NO_ACCUMULATE && backoffActive(trackBin)) return;
         capDb = Math.max(0, (int) Math.floor(gainTargetDb - FEEDBACK_GAIN_STEP_DB + 1e-3f));
         capActive = true;
-        gainTargetDb = capDb;
-        gainTarget = (float) Math.pow(10, capDb / 20f);
-        gain = Math.min(gain, gainTarget);
+        recomputeGainTarget();
+    }
+
+    private void enterHold() {
         feedbackState = FEEDBACK_CONFIRMED;
         confirmTime = clock;
         holdUntil = clock + holdSamples;
         duckDown = true;
+        persistentSince = -1;
+    }
+
+    /**
+     * Makeup gain target from the clamped snapshot, the feedback cap and the pending
+     * clamp. The applied gain drops at once; a higher target (retracted cap) is reached
+     * by the normal tau 50 ms rise.
+     */
+    private void recomputeGainTarget() {
+        float db = snapshotGainDb;
+        if (capActive) db = Math.min(db, capDb);
+        if (verifyCapDb >= 0) db = Math.min(db, verifyCapDb);
+        gainTargetDb = db;
+        gainTarget = (float) Math.pow(10, db / 20f);
+        gain = Math.min(gain, gainTarget);
+    }
+
+    private void arm(int cause, int lag, boolean gone) {
+        armedBin = trackBin;
+        armedCause = cause;
+        armedLag = lag;
+        armedGone = gone;
+        armedUntil = clock + armSamples;
+    }
+
+    /** Arm time over (feedback solved or never verifiable): a pending confirmation counts. */
+    private void disarm() {
+        armedBin = -1;
+        armedGone = false;
+        if (pendingEvent) resolvePending(false);
+    }
+
+    /** Ends a pending S-b / S-c confirmation that did not stop: count it (policy permitting). */
+    private void resolvePending(boolean external) {
+        pendingEvent = false;
+        verifyCapDb = -1;
+        recomputeGainTarget();
+        if (external && cancelPolicy == MUTE_CANCEL_RETRACT) return;
+        countEvent();
+    }
+
+    /**
+     * v0.5 stop verification. Mute 1 now (5 ms raised cosine), restore after D^ + 40 ms
+     * to at most the confirmed level (the duck stays at its floor, C-2), mute 2 after
+     * another D^ + 40 ms (C-1). Allocation-free.
+     */
+    private void startVerification(int cause, int lag, boolean afterGone) {
+        verifyCause = cause;
+        verifyLag = Math.max(1, lag);
+        verifySegment = Math.min(verifyLag + muteExtraFrames, muteMaxFrames);
+        verifyMute2 = 2 * verifySegment;
+        verifyFrame = 0;
+        verifyPhase2 = false;
+        verifyReappeared = false;
+        verifySearching = false;
+        verifyRun = 0;
+        verifyRef = detector.binLevelDb(trackBin);
+        verifyAfterGone = afterGone;
+        feedbackState = FEEDBACK_VERIFY;
+        duckRampUp = false;
+        if (duckFloor > DUCK_GAIN) setDuckFloor(DUCK_GAIN);
+        duckDown = true;
+        muted = true;
+        verifyCount++;
+        verifyBudgetSlot = budgetPos;
+        budgetStart[budgetPos] = clock;
+        budgetLength[budgetPos] = 2L * verifySegment * detector.hop;
+        budgetPos = (budgetPos + 1) % budgetStart.length;
+    }
+
+    /**
+     * One analysis frame of the verification (frame s after its start). For a mute
+     * starting at frame a and D^ = L frames, allowing +-1 frame on D^, the 10.7 ms window
+     * and the 5 ms ramp: frames a+1 .. a+L-1 still hear the loop (must NOT be silent: a
+     * tone that vanishes before the causal time is external); frames a+L+5 .. a+seg+L-1
+     * cannot hear any loop signal whatever the loop gain (must ALL be silent: anything
+     * there is external). Mute 2 runs only if the tone came back ("present"); if it stayed
+     * away until mute 2 ("gone", e.g. a short loop whose loop gain at the restore level is
+     * below 1), the stop is armed and the next detection of the tone verifies again.
+     */
+    private void verifyStep(FeedbackDetector d) {
+        int s = ++verifyFrame;
+        float level = d.binLevelDb(trackBin);
+        boolean silent = level <= verifyRef - MUTE_DROP_DB || !d.binTonal(trackBin, CONFIRM_TONAL_DB);
+        int lag = verifyLag;
+        int seg = verifySegment;
+        if (!verifyPhase2) {
+            if (s == seg) muted = false;
+            // Mute 1 silent runs, from the start: a run of >= seg - 5 frames is the notch
+            // the mute leaves at the microphone one (true) loop delay later.
+            int notch = -1;
+            if (silent) {
+                if (verifyRun++ == 0) verifyRunStart = s;
+            } else {
+                if (verifyRun >= seg - 5 && verifyRunStart >= 2) notch = verifyRunStart;
+                verifyRun = 0;
+            }
+            if (verifySearching) {
+                // D^ from the confirmation was wrong (e.g. a spurious lag of 1 frame in a
+                // long loop): accept the notch at its measured onset, then mute 2 must
+                // show the same loop delay (+-1 frame) again.
+                if (notch >= 0) {
+                    startMute2(Math.max(1, notch - 3), level);
+                } else if (s > maxLagFrames + seg + 5) {
+                    verifyEnd(VERIFY_EXTERNAL);
+                }
+                return;
+            }
+            if (s == verifyMute2) {
+                if (!silent) {
+                    startMute2(lag, level);
+                } else {
+                    verifyEnd(verifyReappeared ? VERIFY_EXTERNAL : VERIFY_GONE);
+                }
+                return;
+            }
+            if (s >= lag + 5 && s <= seg + lag - 1 && !silent) {
+                // Not silent where the loop cannot reach the microphone at D^: external,
+                // unless the notch shows up at another loop delay (search up to 300 ms).
+                if (notch >= 0 && notch != lag + 5) {
+                    startMute2(Math.max(1, notch - 3), level);
+                } else {
+                    verifySearching = true;
+                }
+                return;
+            }
+            if (s > seg + lag - 1 && !silent) verifyReappeared = true;
+            return;
+        }
+        if (s == verifyMute2 + seg) muted = false;
+        int rel = s - verifyMute2;
+        if (rel >= lag + 5 && rel <= seg + lag - 1) {
+            if (!silent) {
+                verifyEnd(VERIFY_EXTERNAL);
+            } else if (rel == seg + lag - 1) {
+                verifyEnd(VERIFY_PASS);
+            }
+        }
+    }
+
+    private boolean verifySearching;
+    private int verifyRun;
+    private int verifyRunStart;
+    private int verifyBudgetSlot;
+
+    /** Starts mute 2 now (the tone is present) for loop delay {@code lag} frames (C-1). */
+    private void startMute2(int lag, float level) {
+        verifyPhase2 = true;
+        verifySearching = false;
+        verifyLag = lag;
+        int previous = verifySegment;
+        verifySegment = Math.min(lag + muteExtraFrames, muteMaxFrames);
+        verifyMute2 = verifyFrame;
+        verifyRef = level;
+        muted = true;
+        budgetLength[verifyBudgetSlot] = (long) (previous + verifySegment) * detector.hop;
+    }
+
+    private static final int VERIFY_PASS = 0;
+    private static final int VERIFY_GONE = 1;
+    private static final int VERIFY_EXTERNAL = 2;
+    private boolean verifyReappeared;
+
+    private void verifyEnd(int result) {
+        if (result == VERIFY_PASS || (result == VERIFY_GONE && verifyAfterGone)) {
+            // Causal silence shown twice: the stop is justified. A pending confirmation is
+            // not counted (as in v0.3, the stopping confirmation never is).
+            pendingEvent = false;
+            requestStop(verifyCause);
+            return;
+        }
+        muted = false;
+        if (result == VERIFY_GONE) {
+            // Vanished exactly at D^ and stayed away: arm, hold, and verify again the next
+            // time the same tone is detected (it regrows once the duck recovers).
+            arm(verifyCause, verifyLag, true);
+            enterHold();
+            return;
+        }
+        // External: no stop. Policy for this confirmation's -6 dB (default: keep).
+        verifyExternalCount++;
+        armedBin = -1;
+        armedGone = false;
+        if (pendingEvent) {
+            resolvePending(true);
+        } else if (cancelPolicy == MUTE_CANCEL_RETRACT) {
+            capDb = prevCapDb;
+            capActive = prevCapActive;
+            recomputeGainTarget();
+        }
+        // C-4 back-off for this tone: 4 s, doubling, cap 60 s.
+        if (backoffBin >= 0 && Math.abs(trackBin - backoffBin) <= LOCK_BIN_TOLERANCE) {
+            backoffExponent = Math.min(backoffExponent + 1, 20);
+        } else {
+            backoffExponent = 0;
+        }
+        backoffBin = trackBin;
+        backoffLastSeen = clock;
+        backoffUntil = clock + Math.min(backoffMinSamples << backoffExponent, backoffMaxSamples);
+        probeDeep = false;
+        probeExternal();
+    }
+
+    private boolean backoffActive(int bin) {
+        return backoffBin >= 0 && Math.abs(bin - backoffBin) <= LOCK_BIN_TOLERANCE && clock < backoffUntil;
+    }
+
+    /**
+     * C-4: not backed off for this tone, and the global mute budget allows one more
+     * verification at loop delay {@code lag}, counted at its worst case (mute 1 plus the
+     * longest mute 2 the D^ search may choose).
+     */
+    private boolean verificationAllowed(int bin, int lag) {
+        if (backoffActive(bin)) return false;
+        long used = 0;
+        for (int i = 0; i < budgetStart.length; i++) {
+            if (clock - budgetStart[i] < budgetWindowSamples) used += budgetLength[i];
+        }
+        long planned = (long) (Math.min(Math.max(1, lag) + muteExtraFrames, muteMaxFrames)
+                + Math.min(maxLagFrames + muteExtraFrames, muteMaxFrames)) * detector.hop;
+        return used + planned <= budgetSamples;
+    }
+
+    /**
+     * True if the tone at {@code bin} did not dip by PRE_DIP_DB or more (a fall from an
+     * earlier frame) within the last PRE_WINDOW_FRAMES - D^ frames ending at
+     * {@code endFrame} (the silent window of the verification, D^ + 3 frames, covers the
+     * rest of 100 ms). Each frame's level is the maximum over itself and the D^ frames
+     * before it: multi-mode feedback beats with period D^ (mode spacing 1 / D), which this
+     * removes; an external dip long enough to fill the silent window (>= D^ + 3 frames) is
+     * at least 2 frames longer than this maximum and still shows. A frame without a
+     * candidate near the bin counts at the band mean level (absent), so growth (absent,
+     * then present) is not a dip. Allocation-free.
+     */
+    private boolean preWindowSteady(int bin, long endFrame, int lag) {
+        int span = Math.max(1, lag);
+        float runMax = -Float.MAX_VALUE;
+        for (long k = endFrame - Math.max(0, PRE_WINDOW_FRAMES - lag) + 1; k <= endFrame; k++) {
+            float level = -Float.MAX_VALUE;
+            for (long j = k - span; j <= k; j++) {
+                if (j < 0 || frameIndex - j >= histBin.length) continue;
+                level = Math.max(level, toneLevel(j, bin));
+            }
+            if (level == -Float.MAX_VALUE) continue;
+            runMax = Math.max(runMax, level);
+            if (runMax - level >= PRE_DIP_DB) return false;
+        }
+        return true;
+    }
+
+    /** History level of the tone at {@code bin} in frame {@code k} (band mean if absent). */
+    private float toneLevel(long k, int bin) {
+        int i = (int) (k % histBin.length);
+        return histBin[i] >= 0 && Math.abs(histBin[i] - bin) <= LOCK_BIN_TOLERANCE ? histPeak[i] : histMean[i];
     }
 
     /** Latches the stop request; the duck then ramps to 0 (only ever quieter). */
@@ -853,6 +1330,37 @@ final class AudioProcessor {
     /** Sample index (1-based clock) at which the latest PROBE started, or -1. */
     long feedbackLastProbeSample() {
         return probeStart;
+    }
+
+    /** v0.5: mute verifications started / ended "external"; samples spent muted. */
+    int feedbackVerifyCount() {
+        return verifyCount;
+    }
+
+    int feedbackVerifyExternalCount() {
+        return verifyExternalCount;
+    }
+
+    long feedbackMutedSamples() {
+        return mutedSamples;
+    }
+
+    /** Loop delay D^ (analysis frames) measured by the latest DOWN stage. */
+    int feedbackLoopDelayFrames() {
+        return (int) loopDelay;
+    }
+
+    /** Current mute multiplier (1 when not muting). */
+    float muteGain() {
+        return muteRamp[mutePos];
+    }
+
+    /**
+     * TEST / HARNESS ONLY (AudioEngine never calls it): policy for the -6 dB of a
+     * confirmation whose stop verification ended "external". Default KEEP (current ruling).
+     */
+    void setMuteCancelPolicy(int policy) {
+        cancelPolicy = policy;
     }
 
     /** Samples processed so far by the mono chain. */
@@ -1131,6 +1639,11 @@ final class AudioProcessor {
 
         float peakLevelDb() {
             return peakLevelDb;
+        }
+
+        /** Band mean level (dBFS per bin, same scale as binLevelDb). */
+        float meanLevelDb() {
+            return levelDb(mean);
         }
 
         boolean shapeOk() {
