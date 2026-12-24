@@ -241,7 +241,9 @@ final class AudioEngine {
             routeVerified = true;
             if (!correctRoute() || !correctMic()) throw new IllegalStateException("音訊路由已變更。");
             main.post(listener::onStarted);
-            AudioProcessor processor = new AudioProcessor(RATE);
+            // Backlog #13 step 3: feedback protection on (duck, gain cap, mute-verified stop) and
+            // frequency memory (proposal 0.5.3: remembered alarm beeps are not ducked).
+            AudioProcessor processor = new AudioProcessor(RATE, true, true);
             // Backlog #13: processed audio starts here, only after both routes were
             // confirmed, so the 0.75 s fade-in starts from 0 here. A route loss in the
             // loop below throws and ends this run (a new start builds a new engine and
@@ -265,6 +267,15 @@ final class AudioEngine {
                     continue;
                 }
                 processor.processStereo(samples, count, controls.get(), stereo);
+                // Backlog #13 step 3: S-a / S-b / S-c (only after a confirmed feedback
+                // event and a passed mute verification). Checked outside trackLock and
+                // before the write loop, so this block is never written; the throw takes
+                // the existing catch -> finally path (pause + flush + release + onStopped).
+                if (processor.feedbackStopRequested()) {
+                    android.util.Log.w(TAG, "Feedback stop: cause=" + processor.feedbackStopCause()
+                            + " events=" + processor.feedbackEventCount());
+                    throw new IllegalStateException(AudioProcessor.FEEDBACK_STOP_REASON);
+                }
                 int total = count * OUT_CHANNELS;
                 int offset = 0;
                 while (running && offset < total) {
