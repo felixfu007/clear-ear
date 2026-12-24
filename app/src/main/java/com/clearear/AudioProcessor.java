@@ -239,13 +239,15 @@ final class AudioProcessor {
      */
     static final float FREQ_MEMORY_SECONDS = 10f;
     /**
-     * OFF pending the lead's / user's ruling (proposal section 0.5.2): enabled it cuts the
-     * T3 / T4 alarm attenuation from 79 % / 94 % to about 1 % / 2 %, but in the JVM scans it
-     * produced 1 false stop (200 seeds x 180 s, 1.5 s hopping steps) and 1 false
-     * confirmation in the v0.3 reverberation matrix, and it delays the confirmation of a
-     * howl that starts right after an external alarm at the same frequency.
+     * Section 0.5.3 growth escape: during a suppressed onset of a remembered frequency, a
+     * level this far above the lowest level since the onset means a growing (feedback)
+     * tone: it is probed at once. An alarm beep has a constant level.
      */
-    static final boolean FREQ_MEMORY_ENABLED = false;
+    static final float FREQ_RISE_ESCAPE_DB = 6f;
+    /** A suppressed onset ends after this many frames without the tone (200 ms; T3 gaps are 500 ms). */
+    static final int FREQ_ONSET_GAP_FRAMES = 40;
+    /** Only an external tone that ended within this time of its onset is remembered (T3 0.5 s, T4 0.1 s). */
+    static final float FREQ_BEEP_MAX_SECONDS = 1.0f;
     /** Fixed number of remembered frequencies (allocated in the constructor). */
     static final int FREQ_MEMORY_SLOTS = 4;
     /**
@@ -454,6 +456,15 @@ final class AudioProcessor {
     private final float memAlpha;
     private long memorySamples;
     private int memorySuppressed;
+    private final boolean[] memOnset = new boolean[FREQ_MEMORY_SLOTS];
+    private final float[] memOnsetMin = new float[FREQ_MEMORY_SLOTS];
+    private final int[] memMisses = new int[FREQ_MEMORY_SLOTS];
+    /** Bin of the latest confirmation if it was a remembered frequency (strict verification), else -1. */
+    private int strictBin = -1;
+    /** Section 0.5.3: external tone waiting to prove beep-like before it is remembered. */
+    private int pendingMemBin = -1;
+    private long toneOnset;
+    private final long beepMaxSamples;
     /** First-probe depth in dB (positive); test / harness hook for candidate 2 (default -DUCK_DB). */
     private float firstProbeDepthDb = -DUCK_DB;
 
@@ -472,6 +483,17 @@ final class AudioProcessor {
      *        the output quieter or request a stop; it never makes anything louder.
      */
     AudioProcessor(int sampleRate, boolean feedbackProtection) {
+        this(sampleRate, feedbackProtection, false);
+    }
+
+    /**
+     * @param frequencyMemory section 0.5.3: remember frequencies judged external and do not
+     *        probe their new onsets (alarm beeps) unless they persist or grow. Only takes
+     *        effect with {@code feedbackProtection}. The 2-argument constructor keeps it off
+     *        (the v0.3 JVM tests assert that every alarm beep is probed); production should
+     *        use {@code AudioProcessor(rate, true, true)}.
+     */
+    AudioProcessor(int sampleRate, boolean feedbackProtection, boolean frequencyMemory) {
         this.feedbackProtection = feedbackProtection;
         this.sampleRate = sampleRate;
         highPass.highPass(sampleRate, 100);
@@ -523,7 +545,8 @@ final class AudioProcessor {
         muteWindow = new short[(int) (budgetWindowSamples / detector.hop)];
         java.util.Arrays.fill(memBin, -1);
         memAlpha = (float) (1 - Math.exp(-detector.hop / (FREQ_PRESENCE_TAU_SECONDS * (double) sampleRate)));
-        memorySamples = FREQ_MEMORY_ENABLED ? Math.round(FREQ_MEMORY_SECONDS * (double) sampleRate) : 0;
+        memorySamples = frequencyMemory ? Math.round(FREQ_MEMORY_SECONDS * (double) sampleRate) : 0;
+        beepMaxSamples = Math.round(FREQ_BEEP_MAX_SECONDS * (double) sampleRate);
     }
 
     /**
@@ -717,7 +740,11 @@ final class AudioProcessor {
             memPresence[i] += ((present ? 1f : 0f) - memPresence[i]) * memAlpha;
             if (present) {
                 memLastSeen[i] = clock;
-            } else if (clock - memLastSeen[i] >= memorySamples) {
+                memMisses[i] = 0;
+            } else if (++memMisses[i] >= FREQ_ONSET_GAP_FRAMES) {
+                memOnset[i] = false; // the onset ended: the next one starts a new rise window
+            }
+            if (!present && clock - memLastSeen[i] >= memorySamples) {
                 memBin[i] = -1;
             }
         }
@@ -736,10 +763,19 @@ final class AudioProcessor {
                     boolean nearLock = candidate && Math.abs(bin - lockBin) <= LOCK_BIN_TOLERANCE;
                     lockMisses = nearLock ? 0 : lockMisses + 1;
                     if (lockMisses >= LOCK_MISS_FRAMES) {
+                        // Section 0.5.3: remember only a beep-like external tone (it ended
+                        // within FREQ_BEEP_MAX_SECONDS of its onset); a persisting tone (e.g. a
+                        // saturated howl whose probe failed) is not remembered.
+                        if (pendingMemBin >= 0 && Math.abs(lockBin - pendingMemBin) <= LOCK_BIN_TOLERANCE
+                                && clock - toneOnset <= beepMaxSamples) {
+                            remember(pendingMemBin);
+                        }
+                        pendingMemBin = -1;
                         lockBin = -1; // the tone ended: a later tone is a new first probe
                         reprobeBin = -1;
                         reprobeFailures = 0;
                     } else if (clock >= lockUntil) {
+                        pendingMemBin = -1; // persisting tone: not beep-like
                         reprobeBin = lockBin; // same tone still present: re-probe
                         lockBin = -1;
                     } else if (nearLock && !lastProbeWasDeep && deepEligible(d, bin)) {
@@ -755,7 +791,7 @@ final class AudioProcessor {
                     reprobeFailures = 0;
                 }
                 if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)
-                        && rememberedQuiet(bin)) {
+                        && rememberedQuiet(d, bin)) {
                     // Frequency memory: a new onset of a recently external frequency that is
                     // not (yet) persistently present: no probe, no duck.
                     memorySuppressed++;
@@ -763,7 +799,10 @@ final class AudioProcessor {
                 }
                 if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)) {
                     boolean reprobe = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE;
-                    if (!reprobe) reprobeFailures = 0;
+                    if (!reprobe) {
+                        reprobeFailures = 0;
+                        toneOnset = clock;
+                    }
                     // D-6: the deeper re-probe only for a very loud tone.
                     probeDeep = reprobe && deepEligible(d, bin);
                     reprobeBin = -1;
@@ -939,19 +978,30 @@ final class AudioProcessor {
     }
 
     /**
-     * No causal evidence: external sound. Recover quickly (tau 50 ms), reduce nothing,
-     * count nothing; ignore this tone until it ends, or until the re-probe wait passes.
-     * D-9 (decided 2026-12-23): every failed (re-)probe of the same tone (-12 or -24 dB)
-     * doubles the wait, 1 -> 2 -> 4 s (cap 4 s); an interruption of the tone (>= 2 frames
-     * without a candidate near it) resets it. v0.5: a stop verification that ends
-     * "external" and an S-a release also end here (same tone lock and back-off).
+     * True if {@code bin} is remembered as external and its current onset should not be
+     * probed: not persistently present (presence escape) and not growing (growth escape:
+     * FREQ_RISE_ESCAPE_DB above the lowest level since the onset started).
      */
-    /** True if {@code bin} is remembered as external and not persistently present. */
-    private boolean rememberedQuiet(int bin) {
+    private boolean rememberedQuiet(FeedbackDetector d, int bin) {
         for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
             if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) {
-                return memPresence[i] < FREQ_PRESENCE_ESCAPE;
+                if (memPresence[i] >= FREQ_PRESENCE_ESCAPE) return false;
+                float level = d.binLevelDb(bin);
+                if (!memOnset[i]) {
+                    memOnset[i] = true;
+                    memOnsetMin[i] = level;
+                    return true;
+                }
+                memOnsetMin[i] = Math.min(memOnsetMin[i], level);
+                return level < memOnsetMin[i] + FREQ_RISE_ESCAPE_DB;
             }
+        }
+        return false;
+    }
+
+    private boolean isRemembered(int bin) {
+        for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
+            if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) return true;
         }
         return false;
     }
@@ -976,6 +1026,7 @@ final class AudioProcessor {
                 if (memLastSeen[i] < memLastSeen[slot]) slot = i;
             }
             memPresence[slot] = 0f;
+            memOnset[slot] = false;
         }
         memBin[slot] = bin;
         memLastSeen[slot] = clock;
@@ -988,8 +1039,16 @@ final class AudioProcessor {
         }
     }
 
+    /**
+     * No causal evidence: external sound. Recover quickly (tau 50 ms), reduce nothing,
+     * count nothing; ignore this tone until it ends, or until the re-probe wait passes.
+     * D-9 (decided 2026-12-23): every failed (re-)probe of the same tone (-12 or -24 dB)
+     * doubles the wait, 1 -> 2 -> 4 s (cap 4 s); an interruption of the tone (>= 2 frames
+     * without a candidate near it) resets it. v0.5: a stop verification that ends
+     * "external" and an S-a release also end here (same tone lock and back-off).
+     */
     private void probeExternal() {
-        remember(trackBin);
+        pendingMemBin = trackBin; // remembered only if it ends soon (beep-like), see IDLE
         feedbackState = FEEDBACK_IDLE;
         duckDown = false;
         duckRampUp = false;
@@ -1010,6 +1069,9 @@ final class AudioProcessor {
      * the mute verification. Otherwise: count and cap the makeup gain 6 dB lower.
      */
     private void confirm() {
+        // Section 0.5.3: a confirmation of a remembered (once external) frequency is verified
+        // strictly: no D^ re-search, no D^/2 branch.
+        strictBin = isRemembered(trackBin) ? trackBin : -1;
         forget(trackBin);
         int cause = STOP_NONE;
         if (confirmOlder >= 0 && clock - confirmOlder <= repeatWindowSamples) {
@@ -1113,6 +1175,7 @@ final class AudioProcessor {
         verifyFrame = 0;
         verifyPhase2 = false;
         verifyReappeared = false;
+        verifyOtherTone = false;
         verifySearching = false;
         verifyRun = 0;
         verifyRef = detector.binLevelDb(trackBin);
@@ -1162,10 +1225,18 @@ final class AudioProcessor {
             verifyRun = 0;
         }
         boolean causalOnset = verifyRun > 0 && onsetNear(verifyRunStart, lag);
+        if (!verifyPhase2 && silent && d.shapeOk() && Math.abs(d.peakBin() - trackBin) > LOCK_BIN_TOLERANCE
+                && d.peakLevelDb() >= verifyRef - MUTE_DROP_DB) {
+            verifyOtherTone = true;
+        }
         // The DOWN stage can lock onto twice the loop delay (e_j also steps at j = 2 D):
         // in mute 1 of a first verification, an onset at D^ / 2 is causal for D = D^ / 2.
         int half = (lag + 1) / 2;
-        boolean halfOnset = !verifyPhase2 && !verifyAfterGone && lag >= 4 && verifyRun > 0
+        // Section 0.5.3: with frequency memory on, every verification is strict (no D^
+        // re-search, no D^/2 branch): the scans showed the re-search as the path of all
+        // new coincidental stops.
+        boolean strict = memorySamples > 0 || (strictBin >= 0 && Math.abs(trackBin - strictBin) <= LOCK_BIN_TOLERANCE);
+        boolean halfOnset = !strict && !verifyPhase2 && !verifyAfterGone && lag >= 4 && verifyRun > 0
                 && !causalOnset && onsetNear(verifyRunStart, half);
         if (!verifyPhase2) {
             if (s == seg) muted = false;
@@ -1183,15 +1254,23 @@ final class AudioProcessor {
                 } else {
                     // Gone only if the causal silence of mute 1 never ended.
                     if (halfOnset && !verifyReappeared) verifyLag = half; // armed with the true D
-                    verifyEnd((causalOnset || halfOnset) && !verifyReappeared ? VERIFY_GONE : VERIFY_EXTERNAL);
+                    // Section 0.5.3 (memory on): another tone appearing while the tracked one
+                    // is silent means a sound that changed pitch, not a dying howl.
+                    boolean otherTone = memorySamples > 0 && verifyOtherTone;
+                    verifyEnd((causalOnset || halfOnset) && !verifyReappeared && !otherTone ? VERIFY_GONE : VERIFY_EXTERNAL);
                 }
                 return;
             }
             if (s >= lag + 5 && s <= seg + lag - 1) {
                 if (!silent) {
                     // Not silent where the loop cannot reach the microphone at D^: external,
-                    // unless the notch shows up later (D^ measured too short).
-                    verifySearching = true;
+                    // unless the notch shows up later (D^ measured too short). Strict
+                    // (remembered frequency): no re-search, external.
+                    if (strict) {
+                        verifyEnd(VERIFY_EXTERNAL);
+                    } else {
+                        verifySearching = true;
+                    }
                 } else if (s == seg + lag - 1) {
                     if (halfOnset) {
                         verifyLag = half; // mute 2 / re-verification use the true D
@@ -1244,6 +1323,8 @@ final class AudioProcessor {
     private static final int VERIFY_GONE = 1;
     private static final int VERIFY_EXTERNAL = 2;
     private boolean verifyReappeared;
+    /** Section 0.5.3: a different tonal peak (within MUTE_DROP_DB of the reference) seen while silent. */
+    private boolean verifyOtherTone;
 
     private void verifyEnd(int result) {
         if (result == VERIFY_PASS || (result == VERIFY_GONE && verifyAfterGone)) {

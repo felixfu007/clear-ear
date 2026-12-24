@@ -126,6 +126,8 @@ public final class AudioProcessorTest {
         testFeedbackAllReprobesBackOffAndLoudResets();
         testFeedbackExternalVerdictRetractsAndReleasesDuckSmoothly();
         testFeedbackFrequencyMemoryOffByDefaultAndCutsAlarmDucking();
+        testFeedbackFrequencyMemoryLetsGrowingHowlThrough();
+        testFeedbackFrequencyMemoryHoppingStepsNeverStop();
         System.out.println("AudioProcessor tests passed");
     }
 
@@ -2722,8 +2724,9 @@ public final class AudioProcessorTest {
 
     /**
      * C-4: a verification that ends "external" backs the same tone off 4 s, then 8 s, ...
-     * (cap 60 s); the global budget keeps muting <= 3 s within any 60 s; default policy
-     * KEEP leaves the confirmation's -6 dB; RETRACT never ends lower than KEEP. Scenario:
+     * 16 s (cap 16 s, lead 2026-12-24; was 60 s); the global budget keeps muting <= 3 s within
+     * any 60 s; the product default RETRACT never ends lower than KEEP (set explicitly here
+     * for the comparison). Scenario:
      * a real 3 kHz howl (gain 18, 10 ms loop, S-b path) and an external 3 kHz tone that
      * sounds exactly while a verification runs, so every verification sees sound in its
      * silent window.
@@ -2873,13 +2876,26 @@ public final class AudioProcessorTest {
     }
 
     /**
-     * Section 0.5.2 candidate 1 (frequency memory), OFF by default pending a ruling. Off:
-     * every T3 beep is probed as in v0.3 (>= 40 of the 45 beeps in 60 s). Enabled (10 s, test
-     * hook): only the first beep is probed, the alarm is attenuated by >= 6 dB for at most
-     * 10 % of its on-time (advisor target), nothing is counted or stopped; <= 8192.
+     * Sections 0.5.2 / 0.5.3 frequency memory. The 2-argument constructor keeps it off (the
+     * v0.3 tests assert that every alarm beep is probed): every T3 beep is probed (>= 40 of
+     * the 45 beeps in 60 s). On (the 3-argument constructor / the same setting through the
+     * test hook): only the first beep is probed, the alarm is attenuated by >= 6 dB for at
+     * most 10 % of its on-time (advisor target), nothing is counted or stopped; <= 8192.
      */
     private static void testFeedbackFrequencyMemoryOffByDefaultAndCutsAlarmDucking() {
-        require(!AudioProcessor.FREQ_MEMORY_ENABLED, "frequency memory must stay off until ruled on");
+        // The 3-argument constructor enables it: open-loop T3 at +12 dB, 60 s, <= 2 probes.
+        AudioProcessor on3 = new AudioProcessor(RATE, true, true);
+        short[] mono = new short[BLOCK];
+        short[] stereo = new short[2 * BLOCK];
+        for (long n = 0; n < 60L * RATE; n += BLOCK) {
+            for (int i = 0; i < BLOCK; i++) {
+                double c = ((n + i) / (double) RATE) % 4.0;
+                mono[i] = (short) Math.round(c < 3.0 && c % 1.0 < 0.5 ? 3277 * Math.sin(2 * Math.PI * 3000 * (n + i) / RATE) : 0);
+            }
+            on3.processStereo(mono, BLOCK, GAIN12, stereo);
+        }
+        require(on3.feedbackProbeCount() <= 2, "3-argument constructor: memory on (" + on3.feedbackProbeCount() + " probes)");
+        requireNoFeedbackChange(on3, "T3 alarm, 3-argument constructor");
         Source t3 = n -> {
             double c = (n / (double) RATE) % 4.0;
             return c < 3.0 && c % 1.0 < 0.5 ? 0.1 * Math.sin(2 * Math.PI * 3000 * n / RATE) : 0;
@@ -2914,5 +2930,70 @@ public final class AudioProcessorTest {
             System.out.println("  T3 3 kHz alarm 60 s, frequency memory " + (enabled == 1 ? "on" : "off") + ": probes "
                     + p.feedbackProbeCount() + ", >= 6 dB for " + Math.round(share * 10) / 10.0 + " % of on-time");
         }
+    }
+
+    /**
+     * Section 0.5.3 (lead's acceptance 3): with frequency memory on, a howl that starts right
+     * after a same-frequency alarm was judged external (T3 at 3 kHz for 8 s, then the alarm
+     * stops and the acoustic path opens) is let through by the growth escape: confirmed
+     * within 10 s, band-passed output above -30 dBFS for at most 5 s within 30 s, every
+     * sample <= 8192. Cases: the worst of the harness alarmhowl matrix.
+     */
+    private static void testFeedbackFrequencyMemoryLetsGrowingHowlThrough() {
+        double[][] cases = {{5, 200, 12, 16}, {5, 200, 12, 8}, {5, 100, 18, 16}, {15, 200, 18, 16}, {5, 5, 12, 16}};
+        double worst = 0;
+        for (double[] c : cases) {
+            FeedbackLoop loop = new FeedbackLoop(new AudioProcessor.Controls(0, 0, 0, (float) c[2], false, false, 0),
+                    (int) (c[1] * RATE / 1000), c[3], c[0]);
+            AudioProcessor p = loop.processor;
+            p.setFrequencyMemorySeconds(AudioProcessor.FREQ_MEMORY_SECONDS);
+            loop.pathOn = false;
+            loop.run(n -> {
+                double cy = (n / (double) RATE) % 4.0;
+                return cy < 3.0 && cy % 1.0 < 0.5 ? 0.1 * Math.sin(2 * Math.PI * 3000 * n / RATE) : 0;
+            }, 8);
+            require(p.feedbackExternalCount() >= 1, "the alarm must have been judged external first");
+            long switchAt = loop.n, confirmedAt = -1, exposed = 0;
+            loop.pathOn = true;
+            while (loop.n < switchAt + 30L * RATE && !p.feedbackStopRequested()) {
+                loop.block(SILENT);
+                int st = p.feedbackState();
+                if (confirmedAt < 0 && (st == AudioProcessor.FEEDBACK_CONFIRMED || st == AudioProcessor.FEEDBACK_VERIFY)) {
+                    confirmedAt = loop.n;
+                }
+                if (loop.bandPeak > Math.pow(10, -30 / 20.0)) exposed += BLOCK;
+            }
+            if (confirmedAt < 0 && p.feedbackStopRequested()) confirmedAt = loop.n;
+            String label = "Q" + (int) c[0] + " loop " + (int) c[1] + " ms gain " + (int) c[2] + " X " + (int) c[3];
+            require(confirmedAt >= 0 && confirmedAt - switchAt <= 10L * RATE, label + ": not confirmed within 10 s");
+            double seconds = exposed / (double) RATE;
+            require(seconds <= 5.0, label + ": exposure " + seconds + " s > 5 s after a remembered alarm");
+            require(loop.maxAbs <= 8192, label + ": hard ceiling exceeded");
+            worst = Math.max(worst, seconds);
+        }
+        System.out.println("  howl after a remembered same-frequency alarm: worst exposure " + Math.round(worst * 100) / 100.0 + " s");
+    }
+
+    /**
+     * Section 0.5.3: with frequency memory on, the review round 4 hopping-step seeds that
+     * stopped the first memory variant (all through the D^ re-search: 20062, 20135, 20150
+     * every 1.5 s; 20060, 20164 every 0.6 s) and the round 4 seed 5240 must not stop; every
+     * sample <= 8192. With memory on every verification is strict (no re-search).
+     */
+    private static void testFeedbackFrequencyMemoryHoppingStepsNeverStop() {
+        double[][] seeds = {{20062, 1.5, 115}, {20135, 1.5, 115}, {20150, 1.5, 55}, {20060, 0.6, 75},
+            {20164, 0.6, 170}, {5240, 0.6, 90}};
+        int verifications = 0;
+        for (double[] c : seeds) {
+            FeedbackLoop loop = new FeedbackLoop(GAIN18, 480, -100);
+            loop.processor.setFrequencyMemorySeconds(AudioProcessor.FREQ_MEMORY_SECONDS);
+            loop.pathOn = false;
+            loop.run(hoppingSteps((int) c[0], c[1]), c[2]);
+            require(!loop.processor.feedbackStopRequested(), "memory on: hopping steps seed " + (int) c[0]
+                    + " must not stop (cause " + loop.processor.feedbackStopCause() + ")");
+            require(loop.maxAbs <= 8192, "hard ceiling exceeded");
+            verifications += loop.processor.feedbackVerifyCount();
+        }
+        System.out.println("  memory on, hopping-step seeds: 6 runs, stops 0, verifications " + verifications);
     }
 }

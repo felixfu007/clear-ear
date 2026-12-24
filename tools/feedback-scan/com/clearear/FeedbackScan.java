@@ -264,9 +264,9 @@ public final class FeedbackScan {
         for (PosResult r : results) if (Double.isNaN(r.confirmMs)) System.out.println("  never confirmed: " + r.label + (r.stopped ? " (stopped)" : r.quietAtEnd ? " (quiet)" : " (UNRESOLVED)"));
         for (PosResult r : results) {
             if (ALL || !r.quietAtEnd || (r.exposure > 3)) {
-                System.out.printf(Locale.ROOT, "  %s: %s stop=%s t=%.2f exp=%.2f cause=%d events=%d verif=%d ext=%d%n",
+                System.out.printf(Locale.ROOT, "  %s: %s stop=%s t=%.2f exp=%.2f cause=%d events=%d verif=%d ext=%d conf=%.0fms%n",
                         r.quietAtEnd ? "slow" : "UNRESOLVED", r.label, r.stopped, r.stopSeconds, r.exposure,
-                        r.cause, r.events, r.verifies, r.externals);
+                        r.cause, r.events, r.verifies, r.externals, r.confirmMs);
             }
         }
     }
