@@ -24,8 +24,8 @@ public final class FeedbackScan {
     static final double TRIM = Math.pow(10, -3 / 20.0);
     /** -1 = processor default (RETRACT); 0 KEEP, 1 RETRACT, 2 NO_ACCUMULATE (v0.5 only). */
     static int policy = -1;
-    /** Frequency memory seconds for v0.5 sweeps (NaN = processor default). */
-    static float memory = Float.NaN;
+    /** Frequency memory seconds for v0.5 sweeps (NaN = processor default); mem=<s> or -Dmem=<s> (also for the Review* programs). */
+    static float memory = Float.parseFloat(System.getProperty("mem", "NaN"));
     /** First-probe depth dB for candidate 2 (NaN = processor default 12). */
     static float firstProbeDepth = Float.NaN;
     static boolean ALL = Boolean.getBoolean("all");
@@ -465,6 +465,7 @@ public final class FeedbackScan {
             stats[i][4] = loop.maxAbs;
             attShare[i] = 100.0 * loop.attenuated / Math.max(1, loop.blocks);
             attShare6[i] = 100.0 * loop.attenuated6 / Math.max(1, loop.blocks);
+            if (Boolean.getBoolean("cases")) System.out.printf(Locale.ROOT, "  CASE %s: >=6 dB %.1f %%, probes %d, confirmations %d, cap %d, verif %s, ext %s, suppressed %s, state %d%n", c.label, attShare6[i], p.feedbackProbeCount(), p.feedbackEventCount(), p.feedbackGainCapDb(), view(p, "feedbackVerifyCount"), view(p, "feedbackVerifyExternalCount"), view(p, "feedbackMemorySuppressedCount"), p.feedbackState());
             int cap = p.feedbackGainCapDb();
             finalGain[i] = cap < 0 ? c.gain : Math.min(c.gain, cap);
             if (p.feedbackStopRequested()) {
@@ -752,6 +753,65 @@ public final class FeedbackScan {
     }
 
     /**
+     * Section 0.5.4 (lead 2026-12-24): two smoke alarms of the same type (interconnected),
+     * T3 pattern, carriers 3100 Hz and 3100 + delta Hz (delta 5..30 Hz: a deep beat inside
+     * one detector bin). Synchronous (gating offset 0 / +-20 ms, carrier phase 0 / 90 deg)
+     * and asynchronous (gating offset 0.25 / 0.5 / 1.0 / 2.0 s); second alarm 0 or -6 dB;
+     * gain 0 / 12 / 18. No acoustic path. Reports per case the share of alarm-on time
+     * (either alarm sounding) under >= 6 dB attenuation (target <= 10 % per case).
+     */
+    static void alarm2(double seconds) {
+        java.util.function.DoublePredicate t3 = t -> { if (t < 0) return false; double c = t % 4.0; return c < 3.0 && c % 1.0 < 0.5; };
+        List<Object[]> cases = new ArrayList<>();
+        for (double delta : new double[] {5, 10, 15, 20, 30})
+            for (double ratioDb : new double[] {0, -6})
+                for (float gain : new float[] {0, 12, 18}) {
+                    for (double offset : new double[] {0, 0.02, -0.02})
+                        for (double phase : new double[] {0, 90}) cases.add(new Object[] {delta, ratioDb, gain, offset, phase, "sync"});
+                    for (double offset : new double[] {0.25, 0.5, 1.0, 2.0}) cases.add(new Object[] {delta, ratioDb, gain, offset, 0.0, "async"});
+                }
+        String[] lines = new String[cases.size()];
+        double[] share = new double[cases.size()];
+        boolean[] stopped = new boolean[cases.size()];
+        int[] confirmations = new int[cases.size()];
+        IntStream.range(0, cases.size()).parallel().forEach(i -> {
+            Object[] c = cases.get(i);
+            double delta = (Double) c[0], ratio = Math.pow(10, (Double) c[1] / 20), offset = (Double) c[3];
+            double phase = Math.toRadians((Double) c[4]);
+            float gain = (Float) c[2];
+            Source s = n -> {
+                double t = n / (double) RATE;
+                double v = 0;
+                if (t3.test(t)) v += 0.1 * Math.sin(2 * Math.PI * 3100 * t);
+                if (t3.test(t - offset)) v += 0.1 * ratio * Math.sin(2 * Math.PI * (3100 + delta) * t + phase);
+                return v;
+            };
+            Loop loop = new Loop(controls(gain, 0), 480, -100, 5);
+            loop.pathOn = false;
+            loop.onTest = n -> t3.test(n / (double) RATE) || t3.test(n / (double) RATE - offset);
+            loop.run(s, seconds);
+            share[i] = 100.0 * loop.onAttenuated6 / Math.max(1, loop.onBlocks);
+            stopped[i] = loop.p.feedbackStopRequested();
+            confirmations[i] = loop.p.feedbackEventCount();
+            lines[i] = String.format(Locale.ROOT, "  %s delta %2.0f Hz B %+.0f dB offset %+.2f s phase %2.0f +%2.0f: >=6 dB %.1f %% (>=1 dB %.1f %%) of alarm-on time, probes %d, confirmations %d, verifications %s, stop %s, suppressed %s",
+                    c[5], delta, c[1], offset, c[4], gain, share[i], 100.0 * loop.onAttenuated / Math.max(1, loop.onBlocks),
+                    loop.p.feedbackProbeCount(), confirmations[i], view(loop.p, "feedbackVerifyCount"), stopped[i],
+                    view(loop.p, "feedbackMemorySuppressedCount"));
+        });
+        int over = 0, stops = 0, conf = 0;
+        List<Double> all = new ArrayList<>();
+        for (int i = 0; i < cases.size(); i++) {
+            if (ALL || Boolean.getBoolean("cases") || share[i] > 10 || stopped[i]) System.out.println(lines[i]);
+            if (share[i] > 10) over++;
+            if (stopped[i]) stops++;
+            if (confirmations[i] > 0) conf++;
+            all.add(share[i]);
+        }
+        System.out.printf(Locale.ROOT, "two detuned T3 alarms (%d cases x %.0f s): >=6 dB of alarm-on time median %.1f p90 %.1f max %.1f %%, cases > 10 %%: %d, with confirmation %d, STOPS %d%n",
+                cases.size(), seconds, pct(all, 50), pct(all, 90), pct(all, 100), over, conf, stops);
+    }
+
+    /**
      * Candidate-1 worst case (lead 2026-12-24, item d): a T3 alarm at 3 kHz plays for 8 s
      * with no acoustic path (judged external, remembered), then stops while a 3 kHz howl
      * path opens. Reports, after the switch, time to the first confirmation, to the stop
@@ -813,6 +873,7 @@ public final class FeedbackScan {
             case "duty": duty(); break;
             case "alarmhowl": alarmHowl(); break;
             case "alarm": alarm(args.length > 1 ? Double.parseDouble(args[1]) : 120); break;
+            case "alarm2": alarm2(args.length > 1 && !args[1].matches("[a-z]+.*") ? Double.parseDouble(args[1]) : 60); break;
             case "hop": hop(Double.parseDouble(args[1]), Integer.parseInt(args[2]), Float.parseFloat(args[3]), Double.parseDouble(args[4]), Integer.parseInt(args[5])); break;
             case "trace": trace(Float.parseFloat(args[1]), Float.parseFloat(args[2]), Integer.parseInt(args[3]),
                     Double.parseDouble(args[4]), Double.parseDouble(args[5]), Double.parseDouble(args[6])); break;
