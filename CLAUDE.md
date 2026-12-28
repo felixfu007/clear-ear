@@ -3,7 +3,13 @@
 Clear Ear：Android 聽力輔助實驗程式（Java、無第三方依賴、minSdk 26 / targetSdk 35）。
 麥克風收音 → DSP（高通、三段 EQ、增益、壓縮、±0.25 FS 限幅）→ 耳機輸出。
 
+## 協作方式（雲端無本機記憶，以此為準；細節見 `docs/交接手冊.md` §3）
+- 一律用台灣繁體中文回覆；使用者不是程式人員，回報與選項用白話、講對聽感/安全的影響。
+- 主管自主運作：只有不可逆、花錢、改產品方向三類事先問；收工如實更新日誌與 backlog 後 commit + push。
+- 倉庫為 PUBLIC：使用者個人健康/身分資料絕不寫入 repo、docs、commit。
+
 ## 必讀文件
+- `docs/交接手冊.md` — 2026-12-28 由本機轉到線上開發；**第一次在新環境開工先讀完**（含環境差異）。
 - `docs/進度日誌.md` — **每次開工先讀最新一筆**（含下次開工順序）；每次收工前由主管更新。
 - `docs/backlog.md` — 待辦與優先序，狀態隨進度即時更新。
 - `docs/系統規格書.md` — 系統行為的唯一契約（As-Built）。
@@ -28,7 +34,7 @@ Clear Ear：Android 聽力輔助實驗程式（Java、無第三方依賴、minSd
 紅線測試（限幅輸出 ≤ 8192）不得刪除或弱化。
 
 ## 建置與測試
-- 建置：`gradlew.bat assembleDebug`（JDK 17）。
+- 建置：`gradlew.bat assembleDebug`（JDK 17；Linux 為 `./gradlew assembleDebug`，需 Android SDK 35，環境不具備時以 GitHub Actions CI 結果為憑據）。
 - JVM 測試：
   `javac -encoding UTF-8 -d build/test-classes app/src/main/java/com/clearear/AudioProcessor.java app/src/main/java/com/clearear/AudioCleanup.java app/src/main/java/com/clearear/NoiseSuppressorController.java app/src/main/java/com/clearear/ControlLimits.java tests/com/clearear/AudioProcessorTest.java`
   `java -cp build/test-classes com.clearear.AudioProcessorTest`
