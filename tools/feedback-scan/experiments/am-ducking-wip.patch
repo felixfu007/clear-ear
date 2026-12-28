@@ -1,0 +1,162 @@
+WIP (backlog #13) - NOT product code, NOT accepted. Experimental switches on top of AudioProcessor.java at 7b3f559.
+Apply to a COPY of AudioProcessor.java (patch <copy> <this file>); all switches default to the original behaviour.
+Candidate: -DH=1 -DR=4 -DHL=16 -DG3=3 -DG4=6. Ablation: -Dgrowth|presence|beep|strict|other=off.
+--- a/AudioProcessor.java
++++ b/AudioProcessor.java
+@@ -250,6 +250,17 @@
+     static final float FREQ_BEEP_MAX_SECONDS = 1.0f;
+     /** Fixed number of remembered frequencies (allocated in the constructor). */
+     static final int FREQ_MEMORY_SLOTS = 4;
++    static boolean on(String k){return !"off".equals(System.getProperty(k));}
++    static final boolean X_STRICT=on("strict"),X_OTHER=on("other"),X_BEEP=on("beep"),X_GROW=on("growth"),X_PRES=on("presence");
++    static final java.util.concurrent.atomic.AtomicLongArray XC=new java.util.concurrent.atomic.AtomicLongArray(16);
++    static { Runtime.getRuntime().addShutdownHook(new Thread(() -> System.out.println("  probe origin: growth "+XC.get(0)+", presence "+XC.get(1)+", not remembered/first "+XC.get(2)+", re-probe "+XC.get(3)+" | external verdicts not stored (tone > 1 s) "+XC.get(4)+", stored "+XC.get(5)+" | confirmation origin growth "+XC.get(8)+" presence "+XC.get(9)+" first "+XC.get(10)+" reprobe "+XC.get(11)+" retracted "+XC.get(13)+" unsteady-release "+XC.get(14)))); }
++    static final int G1=Integer.getInteger("G1",0),G2=Integer.getInteger("G2",0),G3=Integer.getInteger("G3",0),G4=Integer.getInteger("G4",1),H=Integer.getInteger("H",0),P=Integer.getInteger("P",0),HL=Integer.getInteger("HL",0),R=Integer.getInteger("R",0);
++    final float[] xe=new float[64]; int xn; long[] xnb=new long[FREQ_MEMORY_SLOTS]; int[] xf=new int[FREQ_MEMORY_SLOTS];
++    final float[] xpk=new float[]{-999,-999,-999,-999};
++    final long[] xhl=new long[FREQ_MEMORY_SLOTS]; boolean xuns; final long[] xpn=new long[FREQ_MEMORY_SLOTS]; final int[] xpf=new int[FREQ_MEMORY_SLOTS];
++    int xrBin=-1; long xrAt; int xrCap; boolean xrAct;
++    float xmax(){float m=-200;for(int i=0;i<G1;i++)m=Math.max(m,xe[i]);return m;}
++    int xo=2, xp=0; final int[] xconf=new int[4]; String xc(){return java.util.Arrays.toString(xconf)+" mem "+java.util.Arrays.toString(memBin);}
+     /**
+      * Safety escape: a remembered frequency present (candidate) for at least this share of
+      * recent time (one-pole average, tau FREQ_PRESENCE_TAU_SECONDS) is probed as before.
+@@ -768,14 +779,14 @@
+                         // saturated howl whose probe failed) is not remembered.
+                         if (pendingMemBin >= 0 && Math.abs(lockBin - pendingMemBin) <= LOCK_BIN_TOLERANCE
+                                 && clock - toneOnset <= beepMaxSamples) {
+-                            remember(pendingMemBin);
++                            remember(pendingMemBin); XC.incrementAndGet(5);
+                         }
+                         pendingMemBin = -1;
+                         lockBin = -1; // the tone ended: a later tone is a new first probe
+                         reprobeBin = -1;
+                         reprobeFailures = 0;
+                     } else if (clock >= lockUntil) {
+-                        pendingMemBin = -1; // persisting tone: not beep-like
++                        if (pendingMemBin >= 0) XC.incrementAndGet(4); pendingMemBin = -1; // persisting tone: not beep-like
+                         reprobeBin = lockBin; // same tone still present: re-probe
+                         lockBin = -1;
+                     } else if (nearLock && !lastProbeWasDeep && deepEligible(d, bin)) {
+@@ -798,7 +809,7 @@
+                     break;
+                 }
+                 if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)) {
+-                    boolean reprobe = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE;
++                    boolean reprobe = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE; xp = xo == 2 && reprobe ? 3 : xo; XC.incrementAndGet(xp);
+                     if (!reprobe) {
+                         reprobeFailures = 0;
+                         toneOnset = clock;
+@@ -914,8 +925,9 @@
+                         if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(d, trackBin)
+                                 && preWindowSteady(trackBin, frameIndex, (int) loopDelay)) {
+                             startVerification(STOP_PERSISTENT, (int) loopDelay, false);
+-                        } else if (clock - persistentSince >= preWaitSamples && !pendingEvent
+-                                && armedBin < 0) {
++                        } else if (clock - persistentSince >= preWaitSamples && (H > 0 || !pendingEvent
++                                && armedBin < 0)) {
++                            if (H > 0) { XC.incrementAndGet(14); armedBin = -1; armedGone = false; if (pendingEvent) resolvePending(true); xuns = true; probeDeep = false; probeExternal(); if (HL > 0) { remember(trackBin); for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) if (memBin[i] >= 0 && Math.abs(trackBin - memBin[i]) <= LOCK_BIN_TOLERANCE) xhl[i] = clock + (long) HL * sampleRate; } xuns = false; break; }
+                             // Self-modulated (or backed-off) tone: no stop; let the duck
+                             // recover so an alarm stays audible.
+                             probeDeep = false;
+@@ -983,17 +995,28 @@
+      * FREQ_RISE_ESCAPE_DB above the lowest level since the onset started).
+      */
+     private boolean rememberedQuiet(FeedbackDetector d, int bin) {
++        xo = 2;
+         for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
+             if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) {
+-                if (memPresence[i] >= FREQ_PRESENCE_ESCAPE) return false;
++                if (clock < xhl[i]) return true;
++                xo = 2; if (X_PRES && memPresence[i] >= FREQ_PRESENCE_ESCAPE && P > 0 && clock < xpn[i]) return true; if (X_PRES && memPresence[i] >= FREQ_PRESENCE_ESCAPE) { xo = 1; return false; }
+                 float level = d.binLevelDb(bin);
++                if (G1 > 0) {
++                    if (!memOnset[i]) { memOnset[i] = true; memOnsetMin[i] = 999; xn = 0; java.util.Arrays.fill(xe, -200f); }
++                    xe[xn++ % G1] = level;
++                    if (xn < G1) return true;
++                    float m = xmax();
++                    memOnsetMin[i] = Math.min(memOnsetMin[i], m);
++                    if (X_GROW && m >= memOnsetMin[i] + FREQ_RISE_ESCAPE_DB && (G2 == 0 || clock >= xnb[i])) { xo = 0; return false; }
++                    return true;
++                }
+                 if (!memOnset[i]) {
+                     memOnset[i] = true;
+                     memOnsetMin[i] = level;
+                     return true;
+                 }
+                 memOnsetMin[i] = Math.min(memOnsetMin[i], level);
+-                return level < memOnsetMin[i] + FREQ_RISE_ESCAPE_DB;
++                if (X_GROW && level >= memOnsetMin[i] + FREQ_RISE_ESCAPE_DB && (G2 == 0 || clock >= xnb[i]) && (G3 == 0 || xf[i] < G4 || level >= xpk[i] + G3)) { xo = 0; return false; } return true;
+             }
+         }
+         return false;
+@@ -1007,6 +1030,7 @@
+     }
+ 
+     /** Remembers {@code bin} as external (refreshes a matching slot, else the oldest). */
++    final int[] xlast = new int[FREQ_MEMORY_SLOTS]; static final boolean same = false;
+     private void remember(int bin) {
+         if (memorySamples <= 0 || bin < 0) return;
+         int slot = -1;
+@@ -1025,7 +1049,7 @@
+                 }
+                 if (memLastSeen[i] < memLastSeen[slot]) slot = i;
+             }
+-            memPresence[slot] = 0f;
++            memPresence[slot] = 0f; xf[slot] = 0; xhl[slot] = 0; xpf[slot] = 0; xpn[slot] = 0; if (Math.abs(bin - xlast[slot]) > LOCK_BIN_TOLERANCE || !same) xpk[slot] = -999; xlast[slot] = bin; xnb[slot] = 0;
+             memOnset[slot] = false;
+         }
+         memBin[slot] = bin;
+@@ -1048,6 +1072,17 @@
+      * "external" and an S-a release also end here (same tone lock and back-off).
+      */
+     private void probeExternal() {
++        if (!X_BEEP) remember(trackBin);
++        if ((G2 > 0 || G3 > 0) && xp == 0) for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) if (memBin[i] >= 0 && Math.abs(trackBin - memBin[i]) <= LOCK_BIN_TOLERANCE) {
++            xf[i]++; if (G2 > 0) xnb[i] = clock + Math.min((long) G2 * sampleRate, (long) sampleRate << Math.min(xf[i], 10));
++        }
++        if (P > 0) { remember(trackBin); for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) if (memBin[i] >= 0 && Math.abs(trackBin - memBin[i]) <= LOCK_BIN_TOLERANCE) {
++            xpn[i] = clock + Math.min((long) P * sampleRate, (long) sampleRate << Math.min(xpf[i]++, 10)); } }
++        if (G3 > 0 && xp == 0) for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) if (memBin[i] >= 0 && Math.abs(trackBin - memBin[i]) <= LOCK_BIN_TOLERANCE)
++            for (int k = 0; k < Math.min(probeLevels.length, PRE_FRAMES + probeFrames); k++) xpk[i] = Math.max(xpk[i], probeLevels[k]);
++        if (R > 0 && (R < 3 || xuns || R == 3 && !preWindowSteady(trackBin, probeStartFrame, 1)) && xrBin >= 0 && Math.abs(trackBin - xrBin) <= LOCK_BIN_TOLERANCE && clock - xrAt < 5L * sampleRate) {
++            capDb = R == 1 ? prevCapDb : xrCap; capActive = R == 1 ? prevCapActive : xrAct; recomputeGainTarget(); xrBin = -1; XC.incrementAndGet(13);
++        }
+         pendingMemBin = trackBin; // remembered only if it ends soon (beep-like), see IDLE
+         feedbackState = FEEDBACK_IDLE;
+         duckDown = false;
+@@ -1069,6 +1104,7 @@
+      * the mute verification. Otherwise: count and cap the makeup gain 6 dB lower.
+      */
+     private void confirm() {
++        XC.incrementAndGet(8+xp); xconf[xp]++;
+         // Section 0.5.3: a confirmation of a remembered (once external) frequency is verified
+         // strictly: no D^ re-search, no D^/2 branch.
+         strictBin = isRemembered(trackBin) ? trackBin : -1;
+@@ -1105,6 +1141,8 @@
+ 
+     /** Counts a confirmed event and caps the makeup gain 6 dB lower (policy permitting). */
+     private void countEvent() {
++        if (xrBin < 0 || Math.abs(trackBin - xrBin) > LOCK_BIN_TOLERANCE || clock - xrAt >= 5L * sampleRate) { xrCap = capDb; xrAct = capActive; }
++        xrBin = trackBin; xrAt = clock;
+         prevCapDb = capDb;
+         prevCapActive = capActive;
+         confirmOlder = confirmNewer;
+@@ -1235,7 +1273,7 @@
+         // Section 0.5.3: with frequency memory on, every verification is strict (no D^
+         // re-search, no D^/2 branch): the scans showed the re-search as the path of all
+         // new coincidental stops.
+-        boolean strict = memorySamples > 0 || (strictBin >= 0 && Math.abs(trackBin - strictBin) <= LOCK_BIN_TOLERANCE);
++        boolean strict = X_STRICT && memorySamples > 0 || X_STRICT && (strictBin >= 0 && Math.abs(trackBin - strictBin) <= LOCK_BIN_TOLERANCE);
+         boolean halfOnset = !strict && !verifyPhase2 && !verifyAfterGone && lag >= 4 && verifyRun > 0
+                 && !causalOnset && onsetNear(verifyRunStart, half);
+         if (!verifyPhase2) {
+@@ -1256,7 +1294,7 @@
+                     if (halfOnset && !verifyReappeared) verifyLag = half; // armed with the true D
+                     // Section 0.5.3 (memory on): another tone appearing while the tracked one
+                     // is silent means a sound that changed pitch, not a dying howl.
+-                    boolean otherTone = memorySamples > 0 && verifyOtherTone;
++                    boolean otherTone = X_OTHER && memorySamples > 0 && verifyOtherTone;
+                     verifyEnd((causalOnset || halfOnset) && !verifyReappeared && !otherTone ? VERIFY_GONE : VERIFY_EXTERNAL);
+                 }
+                 return;
