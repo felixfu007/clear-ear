@@ -29,6 +29,20 @@ public final class FeedbackScan {
     /** First-probe depth dB for candidate 2 (NaN = processor default 12). */
     static float firstProbeDepth = Float.NaN;
     static boolean ALL = Boolean.getBoolean("all");
+    /** -Dstride=<k>: only every k-th case of the neg and alarm2 matrices (quick representative subset). */
+    static final int STRIDE = Math.max(1, Integer.getInteger("stride", 1));
+    /**
+     * ">= 6 dB" threshold. The -6 dB steps of the processor (RELEASE stage, gain cap) are
+     * exactly 6 dB, so a bare 10^(-6/20) comparison counted them or not depending on float
+     * rounding (and on the gain setting). 0.05 dB of tolerance counts them always.
+     */
+    static final double ATT6 = Math.pow(10, -(6 - 0.05) / 20.0);
+
+    static <T> List<T> subset(List<T> cases) {
+        List<T> kept = new ArrayList<>();
+        for (int i = 0; i < cases.size(); i += STRIDE) kept.add(cases.get(i));
+        return kept;
+    }
 
     interface Source {
         double at(long n);
@@ -59,7 +73,7 @@ public final class FeedbackScan {
         long lastExposed = -1;
         long firstProbe = -1;
         // Attenuation share (duck < 1, mute < 1 or makeup gain below the snapshot) and C-4 budget.
-        long blocks, attenuated, attenuated6, onBlocks, onAttenuated, onAttenuated6, budgetFull;
+        long blocks, attenuated, attenuated6, onBlocks, onAttenuated, onAttenuated6, onCapped6, budgetFull;
         java.util.function.LongPredicate onTest;
         float gainLinear = 1f;
         static final Method MUTE_GAIN = find("muteGain");
@@ -160,7 +174,7 @@ public final class FeedbackScan {
                 throw new IllegalStateException(e);
             }
             boolean att = factor < Math.pow(10, -1 / 20.0);
-            boolean att6 = factor < Math.pow(10, -6 / 20.0);
+            boolean att6 = factor < ATT6;
             blocks++;
             if (att) attenuated++;
             if (att6) attenuated6++;
@@ -168,6 +182,7 @@ public final class FeedbackScan {
                 onBlocks++;
                 if (att) onAttenuated++;
                 if (att6) onAttenuated6++;
+                if (p.smoothedGain() / (double) gainLinear < ATT6) onCapped6++;
             }
             if (firstConfirm < 0 && (p.feedbackState() == 2 || p.feedbackState() == 4 || p.feedbackStopRequested())) firstConfirm = n;
         }
@@ -441,8 +456,9 @@ public final class FeedbackScan {
     }
 
     static void negative(double seconds, String filter) {
-        List<NegCase> cases = negativeCases();
-        if (filter != null) cases.removeIf(c -> !c.label.contains(filter) && !c.family.contains(filter));
+        List<NegCase> all = negativeCases();
+        if (filter != null) all.removeIf(c -> !c.label.contains(filter) && !c.family.contains(filter));
+        List<NegCase> cases = subset(all);
         String[] fam = new String[cases.size()];
         int[][] stats = new int[cases.size()][5];
         float[] finalGain = new float[cases.size()];
@@ -757,21 +773,24 @@ public final class FeedbackScan {
      * T3 pattern, carriers 3100 Hz and 3100 + delta Hz (delta 5..30 Hz: a deep beat inside
      * one detector bin). Synchronous (gating offset 0 / +-20 ms, carrier phase 0 / 90 deg)
      * and asynchronous (gating offset 0.25 / 0.5 / 1.0 / 2.0 s); second alarm 0 or -6 dB;
-     * gain 0 / 12 / 18. No acoustic path. Reports per case the share of alarm-on time
+     * gain 0 / 12 / 18. No acoustic path. Reports stops, false confirmations and the share of alarm-on time
      * (either alarm sounding) under >= 6 dB attenuation (target <= 10 % per case).
      */
     static void alarm2(double seconds) {
         java.util.function.DoublePredicate t3 = t -> { if (t < 0) return false; double c = t % 4.0; return c < 3.0 && c % 1.0 < 0.5; };
-        List<Object[]> cases = new ArrayList<>();
+        List<Object[]> matrix = new ArrayList<>();
         for (double delta : new double[] {5, 10, 15, 20, 30})
             for (double ratioDb : new double[] {0, -6})
                 for (float gain : new float[] {0, 12, 18}) {
                     for (double offset : new double[] {0, 0.02, -0.02})
-                        for (double phase : new double[] {0, 90}) cases.add(new Object[] {delta, ratioDb, gain, offset, phase, "sync"});
-                    for (double offset : new double[] {0.25, 0.5, 1.0, 2.0}) cases.add(new Object[] {delta, ratioDb, gain, offset, 0.0, "async"});
+                        for (double phase : new double[] {0, 90}) matrix.add(new Object[] {delta, ratioDb, gain, offset, phase, "sync"});
+                    for (double offset : new double[] {0.25, 0.5, 1.0, 2.0}) matrix.add(new Object[] {delta, ratioDb, gain, offset, 0.0, "async"});
                 }
+        List<Object[]> cases = subset(matrix);
         String[] lines = new String[cases.size()];
         double[] share = new double[cases.size()];
+        double[] share1 = new double[cases.size()];
+        double[] capped = new double[cases.size()];
         boolean[] stopped = new boolean[cases.size()];
         int[] confirmations = new int[cases.size()];
         IntStream.range(0, cases.size()).parallel().forEach(i -> {
@@ -791,6 +810,8 @@ public final class FeedbackScan {
             loop.onTest = n -> t3.test(n / (double) RATE) || t3.test(n / (double) RATE - offset);
             loop.run(s, seconds);
             share[i] = 100.0 * loop.onAttenuated6 / Math.max(1, loop.onBlocks);
+            share1[i] = 100.0 * loop.onAttenuated / Math.max(1, loop.onBlocks);
+            capped[i] = 100.0 * loop.onCapped6 / Math.max(1, loop.onBlocks);
             stopped[i] = loop.p.feedbackStopRequested();
             confirmations[i] = loop.p.feedbackEventCount();
             lines[i] = String.format(Locale.ROOT, "  %s delta %2.0f Hz B %+.0f dB offset %+.2f s phase %2.0f +%2.0f: >=6 dB %.1f %% (>=1 dB %.1f %%) of alarm-on time, probes %d, confirmations %d, verifications %s, stop %s, suppressed %s",
@@ -798,17 +819,30 @@ public final class FeedbackScan {
                     loop.p.feedbackProbeCount(), confirmations[i], view(loop.p, "feedbackVerifyCount"), stopped[i],
                     view(loop.p, "feedbackMemorySuppressedCount"));
         });
-        int over = 0, stops = 0, conf = 0;
-        List<Double> all = new ArrayList<>();
+        for (int i = 0; i < cases.size(); i++) if (ALL || Boolean.getBoolean("cases") || stopped[i]) System.out.println(lines[i]);
+        alarm2Summary("sync", cases, share, share1, capped, stopped, confirmations, seconds);
+        alarm2Summary("async", cases, share, share1, capped, stopped, confirmations, seconds);
+        alarm2Summary("all", cases, share, share1, capped, stopped, confirmations, seconds);
+    }
+
+    static void alarm2Summary(String group, List<Object[]> cases, double[] share, double[] share1, double[] capped,
+            boolean[] stopped, int[] confirmations, double seconds) {
+        int n = 0, over = 0, stops = 0, conf = 0, confTotal = 0;
+        List<Double> six = new ArrayList<>(), one = new ArrayList<>(), cap = new ArrayList<>();
         for (int i = 0; i < cases.size(); i++) {
-            if (ALL || Boolean.getBoolean("cases") || share[i] > 10 || stopped[i]) System.out.println(lines[i]);
+            if (!group.equals("all") && !group.equals(cases.get(i)[5])) continue;
+            n++;
             if (share[i] > 10) over++;
             if (stopped[i]) stops++;
             if (confirmations[i] > 0) conf++;
-            all.add(share[i]);
+            confTotal += confirmations[i];
+            six.add(share[i]);
+            one.add(share1[i]);
+            cap.add(capped[i]);
         }
-        System.out.printf(Locale.ROOT, "two detuned T3 alarms (%d cases x %.0f s): >=6 dB of alarm-on time median %.1f p90 %.1f max %.1f %%, cases > 10 %%: %d, with confirmation %d, STOPS %d%n",
-                cases.size(), seconds, pct(all, 50), pct(all, 90), pct(all, 100), over, conf, stops);
+        System.out.printf(Locale.ROOT, "two detuned T3 %-5s (%d cases x %.0f s): STOPS %d, cases with false confirmation %d (confirmations %d); alarm-on time >=1 dB median %.1f p90 %.1f max %.1f %%; >=6 dB median %.1f p90 %.1f max %.1f %% (gain cap alone max %.1f %%), cases > 10 %%: %d%n",
+                group, n, seconds, stops, conf, confTotal, pct(one, 50), pct(one, 90), pct(one, 100),
+                pct(six, 50), pct(six, 90), pct(six, 100), pct(cap, 100), over);
     }
 
     /**
