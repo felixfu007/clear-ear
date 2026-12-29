@@ -887,6 +887,75 @@ public final class FeedbackScan {
                 pct(exposure, 50), pct(exposure, 90), pct(exposure, 100));
     }
 
+    /**
+     * Section 0.5.4 acceptance: two detuned T3 alarms (3000 Hz and 3000 + 5 / 15 / 30 Hz, no
+     * acoustic path) sound first; then they stop and a howl path at the SAME frequency opens.
+     * Gating offset 0 (synchronous) or 0.25 / 0.5 / 2 s (asynchronous); switch at 8.0 s (after
+     * a pause) or 10.5 s (directly after a beep, no gap); Q5/Q15 x loop 5/100/200 ms x gain
+     * 12/18 x excess 8/16 dB: 576 cases. Reports, per group and after the switch, the first
+     * confirmation, the exposure within 30 s, cases above 5 s and howls not resolved.
+     */
+    static void alarm2Howl() {
+        java.util.function.DoublePredicate t3 = t -> { if (t < 0) return false; double c = t % 4.0; return c < 3.0 && c % 1.0 < 0.5; };
+        List<double[]> matrix = new ArrayList<>();
+        for (double delta : new double[] {5, 15, 30}) for (double offset : new double[] {0, 0.25, 0.5, 2.0})
+            for (double switchS : new double[] {8.0, 10.5}) for (double q : new double[] {5, 15}) for (double ms : new double[] {5, 100, 200})
+                for (double gain : new double[] {12, 18}) for (double x : new double[] {8, 16}) matrix.add(new double[] {delta, offset, switchS, q, ms, gain, x});
+        List<double[]> cases = subset(matrix);
+        double[] confirm = new double[cases.size()], exposure = new double[cases.size()];
+        int[] before = new int[cases.size()];
+        boolean[] stopBefore = new boolean[cases.size()], resolved = new boolean[cases.size()];
+        IntStream.range(0, cases.size()).parallel().forEach(i -> {
+            double[] c = cases.get(i);
+            Loop loop = new Loop(controls((float) c[5], 0), (int) c[4] * RATE / 1000, c[6], c[3]);
+            loop.pathOn = false;
+            loop.run(n -> {
+                double t = n / (double) RATE, v = 0;
+                if (t3.test(t)) v += 0.1 * Math.sin(2 * Math.PI * 3000 * t);
+                if (t3.test(t - c[1])) v += 0.1 * Math.sin(2 * Math.PI * (3000 + c[0]) * t);
+                return v;
+            }, c[2]);
+            stopBefore[i] = loop.p.feedbackStopRequested();
+            before[i] = loop.p.feedbackEventCount();
+            long switchAt = loop.n, exposedBefore = loop.exposedSamples;
+            loop.pathOn = true;
+            // A state left over from a false confirmation of the alarm is not a confirmation of the howl.
+            boolean idleSeen = false;
+            long first = -1;
+            while (loop.n < switchAt + 30L * RATE && !loop.p.feedbackStopRequested()) {
+                loop.block(SILENT);
+                int st = loop.p.feedbackState();
+                boolean conf = st == 2 || st == 4 || loop.p.feedbackStopRequested();
+                if (!conf) idleSeen = true;
+                if (first < 0 && idleSeen && conf) first = loop.n;
+            }
+            confirm[i] = first < 0 ? Double.NaN : (first - switchAt) / (double) RATE;
+            exposure[i] = (loop.exposedSamples - exposedBefore) / (double) RATE;
+            resolved[i] = loop.p.feedbackStopRequested() || loop.n - loop.lastExposed > RATE;
+        });
+        for (String group : new String[] {"sync", "async", "all"}) {
+            List<Double> conf = new ArrayList<>(), exp = new ArrayList<>();
+            int n = 0, never = 0, over = 0, falseConf = 0, stops = 0, open = 0;
+            for (int i = 0; i < cases.size(); i++) {
+                if (!group.equals("all") && group.equals("sync") != (cases.get(i)[1] == 0)) continue;
+                n++;
+                if (Double.isNaN(confirm[i])) never++; else conf.add(confirm[i]);
+                exp.add(exposure[i]);
+                if (exposure[i] > 5) over++;
+                if (before[i] > 0) falseConf++;
+                if (stopBefore[i]) stops++;
+                if (!resolved[i]) open++;
+            }
+            System.out.printf(Locale.ROOT, "two detuned alarms then howl %-5s (%d cases): first confirmation after switch median %.2f p90 %.2f max %.2f s (never %d); exposure median %.2f p90 %.2f max %.2f s, > 5 s: %d, unresolved %d; before the switch: false confirmation in %d cases, false stops %d%n",
+                    group, n, pct(conf, 50), pct(conf, 90), pct(conf, 100), never, pct(exp, 50), pct(exp, 90), pct(exp, 100), over, open, falseConf, stops);
+        }
+        for (int i = 0; i < cases.size(); i++) {
+            double[] c = cases.get(i);
+            if (ALL || exposure[i] > 5 || !resolved[i]) System.out.printf(Locale.ROOT, "  delta %.0f Hz offset %.2f s switch %.1f s Q%.0f loop %.0f ms gain %.0f X %.0f: first confirmation %.2f s, exposure %.2f s, resolved %s, earlier false confirmations %d%n",
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], confirm[i], exposure[i], resolved[i], before[i]);
+        }
+    }
+
     public static void main(String[] args) {
         String mode = args.length > 0 ? args[0] : "pos";
         for (String a : args) {
@@ -906,6 +975,7 @@ public final class FeedbackScan {
             case "masked": masked(90); break;
             case "duty": duty(); break;
             case "alarmhowl": alarmHowl(); break;
+            case "alarm2howl": alarm2Howl(); break;
             case "alarm": alarm(args.length > 1 ? Double.parseDouble(args[1]) : 120); break;
             case "alarm2": alarm2(args.length > 1 && !args[1].matches("[a-z]+.*") ? Double.parseDouble(args[1]) : 60); break;
             case "hop": hop(Double.parseDouble(args[1]), Integer.parseInt(args[2]), Float.parseFloat(args[3]), Double.parseDouble(args[4]), Integer.parseInt(args[5])); break;
