@@ -96,7 +96,7 @@ public final class MainActivity extends Activity {
         TextView title = text("Clear Ear", 30, Color.rgb(19, 51, 45));
         title.setTypeface(null, android.graphics.Typeface.BOLD);
         content.addView(title);
-        TextView subtitle = text("讓身邊的聲音更清晰", 16, Color.rgb(70, 99, 91));
+        TextView subtitle = text("環境聲音放大實驗程式", 16, Color.rgb(70, 99, 91));
         subtitle.setPadding(0, dp(4), 0, dp(24));
         content.addView(subtitle);
         status = text("", 17, Color.rgb(19, 76, 63));
