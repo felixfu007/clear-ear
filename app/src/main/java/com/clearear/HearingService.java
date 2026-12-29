@@ -40,7 +40,7 @@ public final class HearingService extends Service {
         debugBuild = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         manager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         NotificationManager notifications = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        notifications.createNotificationChannel(new NotificationChannel(CHANNEL, "聽力輔助",
+        notifications.createNotificationChannel(new NotificationChannel(CHANNEL, "聲音放大",
                 NotificationManager.IMPORTANCE_LOW));
     }
 

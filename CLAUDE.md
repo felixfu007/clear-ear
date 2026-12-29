@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Clear Ear：Android 聽力輔助實驗程式（Java、無第三方依賴、minSdk 26 / targetSdk 35）。
+Clear Ear：Android 環境聲音放大實驗程式（Java、無第三方依賴、minSdk 26 / targetSdk 35）。
 麥克風收音 → DSP（高通、三段 EQ、增益、壓縮、±0.25 FS 限幅）→ 耳機輸出。
 
 ## 協作方式（雲端無本機記憶，以此為準；細節見 `docs/交接手冊.md` §3）
