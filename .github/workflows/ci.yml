@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build-and-redline-test:
     name: assembleDebug + 紅線測試
@@ -61,6 +64,17 @@ jobs:
           mkdir -p build/test-classes-session
           javac -encoding UTF-8 -d build/test-classes-session app/src/main/java/com/clearear/SessionGainState.java app/src/main/java/com/clearear/ControlLimits.java app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/SessionGainStateTest.java
           java -cp build/test-classes-session com.clearear.SessionGainStateTest
+
+      # 放在所有測試之後：任何測試失敗就不提供安裝檔。
+      # 測試版、非正式簽章；公開倉庫中任何登入 GitHub 的人都能下載
+      # （使用者裁決 2026-12-28，見 docs/release/release-checklist.md 開頭）。
+      - name: 提供測試版 APK 下載
+        uses: actions/upload-artifact@v7
+        with:
+          name: clear-ear-debug-${{ github.run_number }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
 
   build-release:
     name: assembleRelease（R8）
