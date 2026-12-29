@@ -140,7 +140,9 @@ public final class MainActivity extends Activity {
 
         TextView warning = text("使用前先將手機媒體音量調低，再慢慢調整。"
                 + "數位音量上限無法保證所有耳機的實際音壓安全。"
-                + "藍牙可能有延遲；本程式不是醫療器材，也不能取代聽力檢查或助聽器。", 14,
+                + "藍牙可能有延遲；本程式不是醫療器材，也不能取代聽力檢查或助聽器。"
+                + "聽到尖銳聲、突然變大聲或耳朵不舒服時，請立即取下耳機並停止收音。"
+                + "請勿在駕駛、過馬路、睡眠或需要留意警報時依賴本程式。", 14,
                 Color.rgb(83, 91, 87));
         warning.setPadding(0, dp(24), 0, 0);
         content.addView(warning);
