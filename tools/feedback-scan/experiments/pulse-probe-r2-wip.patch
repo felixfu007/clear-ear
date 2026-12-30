@@ -1,9 +1,9 @@
-WIP (backlog #13, round 2, stage 3) - NOT product code, NOT accepted. Diff against AudioProcessor.java at 1cb534d; supersedes pulse-probe-wip.patch.
-Advisor conditions: RM ramps, BK back-off, GB 3 per 5 s / 10 per 60 s, GX (2 = probes with causal evidence are not counted),
-LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only while the tone sounds). PH: next pulse off the echoes of the previous one.
+WIP (backlog #13, round 2, FROZEN CANDIDATE) - NOT product code, NOT accepted. Diff against AudioProcessor.java at 1cb534d; supersedes pulse-probe-wip.patch.
+Run with mem=10 and no -D switches. RM ramps, BK=3 back-off 1/2/3/4/8/16 s (an undecided probe waits 1 s and does not lengthen it),
+GB 3 per 5 s / 10 per 60 s counting every probe (GX=0), LO/LOT -6 dB for 120 ms after a loud pulse, FM -6 dB after the first match (max 1.5 s, only while the tone sounds).
 --- a/AudioProcessor.java
 +++ b/AudioProcessor.java
-@@ -258,6 +258,157 @@
+@@ -258,6 +258,161 @@
       */
      static final float FREQ_PRESENCE_ESCAPE = 0.85f;
      static final float FREQ_PRESENCE_TAU_SECONDS = 0.4f;
@@ -88,7 +88,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
 +        if (present || PR > 0 && tonePresent(d, trackBin)) lastPresent = t;
 +        // Stage 3: -6 dB only while the tone sounds. With the tone gone there is nothing to protect,
 +        // and holding -6 dB would keep a marginal howl from regrowing for the second pulse.
-+        if (HR > 0 && !pulseOn && pulsePos == 0 && duckDown && t - lastPresent >= HR) { duckDown = false; duckRampUp = false; }
++        if (HR > 0 && !pulseOn && pulsePos == 0 && duckDown && (t - lastPresent >= HR || LOT > 0 && firstMatch < 0 && t >= pulseAts[Math.max(0, pulses - 1)] + PL + LOT)) { duckDown = false; duckRampUp = false; }
 +        else if (HR > 0 && FM > 0 && firstMatch >= 0 && !duckDown && strong(d, t)) holdSix();
 +        if (t == pulseAt && pulses > 0 && !strong(d, t)) {
 +            if (t - lastHitAt > WP) { if (DBG) { dbg.append("W"); dump(1,t); } if (EXR > 0 && baseBin >= 0 && Math.abs(trackBin - baseBin) <= LOCK_BIN_TOLERANCE) refute(); probeExternal(); return; }
@@ -126,12 +126,16 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
 +    /** Matches at lag j from EARLIER pulses only: one pulse can never count twice. */
 +    private int prevHits(int j) { if (CS == 1 && lastHit[j] < pulses - 1 || CS == 2 && lastMiss[j] > lastHit[j]) return 0; return lastHit[j] == pulses && hits[j] > 0 ? hits[j] - 1 : hits[j]; }
 +    // ---- advisor conditions (stage 3) ----
-+    static final int RM=I("RM",1), BK=I("BK",1), GB=I("GB",1), GX=I("GX",2), LO=I("LO",1), FM=I("FM",1), IA=I("IA",3);
++    static final int RM=I("RM",1), BK=I("BK",3), GB=I("GB",1), GX=I("GX",0), LO=I("LO",1), FM=I("FM",1), IA=I("IA",3);
 +    static final float PM=F("PM",-46); private float firstRef;
 +    /** The tone is back far enough above the noise floor (or near its first level) for a pulse to be informative. */
 +    private boolean strong(FeedbackDetector d, int t) { return tonePresent(d, trackBin) && lev[t] >= Math.min(PM, firstRef - 10f); }
 +    /** Next pulse off the echoes (multiples of the lag) of the previous one: on an echo the output is already low. */
 +    static final int PH=I("PH",1);
++    /** Frames after a pulse for which the "loud" -6 dB lasts without any match (0 = until the verdict, about 300 ms). */
++    static final int LOT=I("LOT",24);
++    /** The probe found the pulse at some lag and no later informative pulse contradicted it: not external, not confirmed. */
++    private boolean undecided() { for (int k = 1; k <= maxLagFrames; k++) if (hits[k] > 0 && lastMiss[k] <= lastHit[k]) return true; return false; }
 +    static final int HR=I("HR",4);
 +    private static int ia(int j) { return j < 3 ? 2 : IA; }
 +    static final float RS=F("RS",1), FMS=F("FMS",1.5), LOD=F("LOD",-18);
@@ -146,7 +150,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
 +        return GB == 0 || clock - starts[(startPos + 7) % 10] >= 5L * sampleRate && clock - starts[startPos] >= 60L * sampleRate;
 +    }
 +    private void probeStarted() { saved = starts[startPos]; starts[startPos] = clock; startPos = (startPos + 1) % 10; }
-+    private void bkFailed() { int i = bkSlot(trackBin); if (i < 0) { i = 0; for (int k = 0; k < 8; k++) { if (bkBin[k] < 0) { i = k; break; } if (bkSeen[k] < bkSeen[i]) i = k; } bkBin[i] = trackBin; bkFail[i] = 0; } bkSeen[i] = clock; boolean open = BK == 2 && firstMatch >= 0; if (GX > 1 && firstMatch >= 0) uncount(); bkNext[i] = probeStart + (long) WAIT[open ? 0 : Math.min(bkFail[i]++, 5)] * sampleRate; }
++    private void bkFailed() { int i = bkSlot(trackBin); if (i < 0) { i = 0; for (int k = 0; k < 8; k++) { if (bkBin[k] < 0) { i = k; break; } if (bkSeen[k] < bkSeen[i]) i = k; } bkBin[i] = trackBin; bkFail[i] = 0; } bkSeen[i] = clock; boolean open = BK == 2 && firstMatch >= 0 || BK == 3 && undecided(); if (GX > 1 && firstMatch >= 0) uncount(); bkNext[i] = probeStart + (long) WAIT[open ? 0 : Math.min(bkFail[i]++, 5)] * sampleRate; }
 +    private void bkConfirmed() { int i = bkSlot(trackBin); if (i >= 0) bkBin[i] = -1; if (GX > 0) uncount(); }
 +    private void uncount() { startPos = (startPos + 9) % 10; starts[startPos] = saved; }
 +    private long saved;
@@ -161,7 +165,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
  
      /**
       * Immutable control snapshot published by the UI. Values are stored as given;
-@@ -520,7 +671,7 @@
+@@ -520,7 +675,7 @@
                  (STOP_PERSISTENT_SECONDS + LOOP_ALLOWANCE_SECONDS) * (double) sampleRate);
          repeatWindowSamples = Math.round(STOP_REPEAT_WINDOW_SECONDS * (double) sampleRate);
          reprobeSamples = Math.round(REPROBE_SECONDS * (double) sampleRate);
@@ -170,7 +174,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
          histBin = new int[histFrames];
          histPeak = new float[histFrames];
          histMean = new float[histFrames];
-@@ -698,7 +849,8 @@
+@@ -698,7 +853,8 @@
              mutedSamples++; // multiplier below 1 (ramps included): C4-a counts these
              mutedThisFrame++;
          }
@@ -180,7 +184,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
      }
  
      private static final float COMPRESSOR_THRESHOLD = 0.1259f;
-@@ -737,7 +889,7 @@
+@@ -737,7 +893,7 @@
          for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
              if (memBin[i] < 0) continue;
              boolean present = candidate && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE;
@@ -189,7 +193,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
              if (present) {
                  memLastSeen[i] = clock;
                  memMisses[i] = 0;
-@@ -748,6 +900,13 @@
+@@ -748,6 +904,13 @@
                  memBin[i] = -1;
              }
          }
@@ -203,7 +207,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
          switch (feedbackState) {
              case FEEDBACK_IDLE:
                  if (judged && armedBin >= 0 && Math.abs(bin - armedBin) <= LOCK_BIN_TOLERANCE
-@@ -790,6 +949,13 @@
+@@ -790,6 +953,13 @@
                      reprobeBin = -1;
                      reprobeFailures = 0;
                  }
@@ -217,7 +221,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
                  if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)
                          && rememberedQuiet(d, bin)) {
                      // Frequency memory: a new onset of a recently external frequency that is
-@@ -797,6 +963,7 @@
+@@ -797,6 +967,7 @@
                      memorySuppressed++;
                      break;
                  }
@@ -225,7 +229,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
                  if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)) {
                      boolean reprobe = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE;
                      if (!reprobe) {
-@@ -821,9 +988,11 @@
+@@ -821,9 +992,11 @@
                      setDuckFloor(probeDeep ? DUCK_REPROBE_GAIN : (float) Math.pow(10, -firstProbeDepthDb / 20));
                      duckDown = true;
                      probeCount++;
@@ -237,7 +241,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
                  // DOWN stage. In a feedback loop L(t) = L(t - D) + loop gain, so at lag j = D
                  // the loop-difference e_j[s] = L[s] - L[s - j] is smooth (multi-mode beating
                  // has period D and cancels) and drops by the duck depth exactly at s = j.
-@@ -914,8 +1083,13 @@
+@@ -914,8 +1087,13 @@
                          if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(d, trackBin)
                                  && preWindowSteady(trackBin, frameIndex, (int) loopDelay)) {
                              startVerification(STOP_PERSISTENT, (int) loopDelay, false);
@@ -253,7 +257,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
                              // Self-modulated (or backed-off) tone: no stop; let the duck
                              // recover so an alarm stays audible.
                              probeDeep = false;
-@@ -985,6 +1159,7 @@
+@@ -985,6 +1163,7 @@
      private boolean rememberedQuiet(FeedbackDetector d, int bin) {
          for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
              if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) {
@@ -261,7 +265,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
                  if (memPresence[i] >= FREQ_PRESENCE_ESCAPE) return false;
                  float level = d.binLevelDb(bin);
                  if (!memOnset[i]) {
-@@ -993,7 +1168,8 @@
+@@ -993,7 +1172,8 @@
                      return true;
                  }
                  memOnsetMin[i] = Math.min(memOnsetMin[i], level);
@@ -271,7 +275,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
              }
          }
          return false;
-@@ -1025,7 +1201,7 @@
+@@ -1025,7 +1205,7 @@
                  }
                  if (memLastSeen[i] < memLastSeen[slot]) slot = i;
              }
@@ -280,7 +284,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
              memOnset[slot] = false;
          }
          memBin[slot] = bin;
-@@ -1035,7 +1211,7 @@
+@@ -1035,7 +1215,7 @@
      /** A confirmation on {@code bin}: it is feedback, so forget it as external. */
      private void forget(int bin) {
          for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
@@ -289,7 +293,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
          }
      }
  
-@@ -1048,6 +1224,11 @@
+@@ -1048,6 +1228,11 @@
       * "external" and an S-a release also end here (same tone lock and back-off).
       */
      private void probeExternal() {
@@ -301,7 +305,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
          pendingMemBin = trackBin; // remembered only if it ends soon (beep-like), see IDLE
          feedbackState = FEEDBACK_IDLE;
          duckDown = false;
-@@ -1088,6 +1269,7 @@
+@@ -1088,6 +1273,7 @@
                  recomputeGainTarget();
              }
              boolean gone = armedTone && armedGone;
@@ -309,7 +313,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
              enterHold();
              if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(detector, trackBin)
                      && preWindowSteady(trackBin, probeStartFrame, (int) loopDelay)) {
-@@ -1103,10 +1285,15 @@
+@@ -1103,10 +1289,15 @@
          enterHold();
      }
  
@@ -327,7 +331,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
          confirmOlder = confirmNewer;
          confirmNewer = clock;
          eventCount++;
-@@ -1350,6 +1537,7 @@
+@@ -1350,6 +1541,7 @@
          armedGone = false;
          if (pendingEvent) {
              resolvePending(true);
@@ -335,7 +339,7 @@ LO -6 dB after a loud pulse, FM -6 dB after the first match (max 1.5 s, only whi
          } else if (cancelPolicy == MUTE_CANCEL_RETRACT) {
              capDb = prevCapDb;
              capActive = prevCapActive;
-@@ -1561,7 +1749,7 @@
+@@ -1561,7 +1753,7 @@
  
      // Test views.
      float duckGain() {
