@@ -44,6 +44,7 @@ public final class FeedbackScan {
         return kept;
     }
 
+    static final List<Double> LOUDS = Collections.synchronizedList(new ArrayList<>());
     interface Source {
         double at(long n);
     }
@@ -56,7 +57,8 @@ public final class FeedbackScan {
         final AudioProcessor.Controls controls;
         final float[] ring;
         final double g;
-        final java.util.Random noise = new java.util.Random(7);
+        static final double[] NOISE = new double[RATE * 185];
+        static { java.util.Random r = new java.util.Random(7); for (int i = 0; i < NOISE.length; i++) NOISE[i] = r.nextGaussian() * 3e-4; }
         final double b0, b2, a1, a2;
         double x1, x2, y1, y2;
         // Exposure: band-passed (same Q) left output, block peak.
@@ -67,6 +69,8 @@ public final class FeedbackScan {
         long n;
         int maxAbs;
         boolean pathOn = true;
+        static final double LOUD = Math.pow(10, -18 / 20.0);
+        long loudSamples, loudAtConfirm = -1;
         long exposedSamples;
         long firstExposed = -1;
         long stopAt = -1;
@@ -140,7 +144,7 @@ public final class FeedbackScan {
                 x1 = fed;
                 y2 = y1;
                 y1 = y;
-                double v = source.at(n + i) + (pathOn ? g * y : 0) + noise.nextGaussian() * 3e-4;
+                double v = source.at(n + i) + (pathOn ? g * y : 0) + NOISE[(int) n + i];
                 mic[i] = (short) Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
             }
             p.processStereo(mic, BLOCK, controls, out);
@@ -161,6 +165,7 @@ public final class FeedbackScan {
                 if (firstExposed < 0) firstExposed = n;
                 lastExposed = n;
             }
+            if (peak > LOUD) loudSamples += BLOCK;
             pos = (pos + BLOCK) % ring.length;
             n += BLOCK;
             if (stopAt < 0 && p.feedbackStopRequested()) stopAt = n;
@@ -184,8 +189,10 @@ public final class FeedbackScan {
                 if (att6) onAttenuated6++;
                 if (p.smoothedGain() / (double) gainLinear < ATT6) onCapped6++;
             }
-            if (firstConfirm < 0 && (p.feedbackState() == 2 || p.feedbackState() == 4 || p.feedbackStopRequested())) firstConfirm = n;
+            if (firstConfirm < 0 && (p.feedbackState() == 2 || p.feedbackState() == 4 || p.feedbackStopRequested())) { firstConfirm = n; loudAtConfirm = loudSamples; }
+            if (onTest != null) { long g = (long) ((n - BLOCK) / (double) RATE / 5.8), b = (long) (((n - BLOCK) / (double) RATE % 5.8) / 0.2); if (g != grp) { grp = g; hit6 = 0; hit1 = 0; } if (b < 4 && onTest.test(n - BLOCK)) { if (att6) hit6 |= 1 << b; if (att) hit1 |= 1 << b; max6 = Math.max(max6, Integer.bitCount(hit6)); max1 = Math.max(max1, Integer.bitCount(hit1)); } }
         }
+        long grp = -1; int hit6, hit1, max6, max1;
 
         void run(Source s, double seconds) {
             long end = n + Math.round(seconds * RATE);
@@ -235,6 +242,7 @@ public final class FeedbackScan {
         r.exposure = loop.exposedSamples / (double) RATE;
         r.cause = loop.p.feedbackStopCause();
         r.events = loop.p.feedbackEventCount();
+        LOUDS.add((loop.loudAtConfirm < 0 ? loop.loudSamples : loop.loudAtConfirm) / (double) RATE);
         r.quietAtEnd = r.stopped || loop.n - loop.lastExposed > RATE;
         Object v = view(loop.p, "feedbackVerifyCount");
         r.verifies = v == null ? -1 : (Integer) v;
@@ -478,7 +486,7 @@ public final class FeedbackScan {
             stats[i][2] = v == null ? 0 : (Integer) v;
             Object ms = view(p, "feedbackMutedSamples");
             stats[i][3] = ms == null ? 0 : (int) (((Long) ms) * 1000 / RATE);
-            stats[i][4] = loop.maxAbs;
+            stats[i][4] = loop.maxAbs; if (Boolean.getBoolean("dbg") && p.feedbackEventCount() > 0) System.out.print("CASE " + c.label + " att6 " + 100.0 * loop.attenuated6 / Math.max(1, loop.blocks) + "\n" + field(p, "dbg"));
             attShare[i] = 100.0 * loop.attenuated / Math.max(1, loop.blocks);
             attShare6[i] = 100.0 * loop.attenuated6 / Math.max(1, loop.blocks);
             if (Boolean.getBoolean("cases")) System.out.printf(Locale.ROOT, "  CASE %s: >=6 dB %.1f %%, probes %d, confirmations %d, cap %d, verif %s, ext %s, suppressed %s, state %d%n", c.label, attShare6[i], p.feedbackProbeCount(), p.feedbackEventCount(), p.feedbackGainCapDb(), view(p, "feedbackVerifyCount"), view(p, "feedbackVerifyExternalCount"), view(p, "feedbackMemorySuppressedCount"), p.feedbackState());
@@ -537,6 +545,7 @@ public final class FeedbackScan {
                 oldBad++;
                 System.out.println("  OLD-SCAN FAIL: " + label + " events " + loop.p.feedbackEventCount()
                         + " stop " + loop.p.feedbackStopRequested());
+                if (Boolean.getBoolean("dbg")) System.out.print(field(loop.p, "dbg"));
             }
         }
     }
@@ -758,6 +767,7 @@ public final class FeedbackScan {
                 loop.pathOn = false;
                 loop.onTest = n -> on.test(n / (double) RATE);
                 loop.run(s, seconds);
+                if (k == 2) System.out.printf("T4 group +%.0f: max beeps per group of 4 with >=6 dB %d, >=1 dB %d; probes %d pulses %s%n", gain, loop.max6, loop.max1, loop.p.feedbackProbeCount(), field(loop.p, "pulsesTotal"));
                 System.out.printf(Locale.ROOT, "alarm %-17s +%2.0f dB %3.0f s: stop %s, probes %d, confirmations %d, verifications %s, muted %s ms, attenuated >=1 dB %.1f %% (>=6 dB %.1f %%) of alarm-on time, overall %.1f %%, budget too full %.1f %% of time%n",
                         names[k], gain, seconds, loop.p.feedbackStopRequested(), loop.p.feedbackProbeCount(), loop.p.feedbackEventCount(),
                         view(loop.p, "feedbackVerifyCount"), ((Long) view(loop.p, "feedbackMutedSamples")) * 1000 / RATE,
@@ -814,10 +824,11 @@ public final class FeedbackScan {
             capped[i] = 100.0 * loop.onCapped6 / Math.max(1, loop.onBlocks);
             stopped[i] = loop.p.feedbackStopRequested();
             confirmations[i] = loop.p.feedbackEventCount();
-            lines[i] = String.format(Locale.ROOT, "  %s delta %2.0f Hz B %+.0f dB offset %+.2f s phase %2.0f +%2.0f: >=6 dB %.1f %% (>=1 dB %.1f %%) of alarm-on time, probes %d, confirmations %d, verifications %s, stop %s, suppressed %s",
+            lines[i] = String.format(Locale.ROOT, "  %s delta %2.0f Hz B %+.0f dB offset %+.2f s phase %2.0f +%2.0f: >=6 dB %.1f %% (>=1 dB %.1f %%) of alarm-on time, probes %d, confirmations %d, verifications %s, stop %s, suppressed %s, pulses " + field(loop.p, "pulsesTotal") + "",
                     c[5], delta, c[1], offset, c[4], gain, share[i], 100.0 * loop.onAttenuated / Math.max(1, loop.onBlocks),
                     loop.p.feedbackProbeCount(), confirmations[i], view(loop.p, "feedbackVerifyCount"), stopped[i],
                     view(loop.p, "feedbackMemorySuppressedCount"));
+            if (confirmations[i] > 0 && Boolean.getBoolean("dbg")) System.out.print(lines[i] + "\n" + field(loop.p, "dbg"));
         });
         for (int i = 0; i < cases.size(); i++) if (ALL || Boolean.getBoolean("cases") || stopped[i]) System.out.println(lines[i]);
         alarm2Summary("sync", cases, share, share1, capped, stopped, confirmations, seconds);
@@ -864,14 +875,15 @@ public final class FeedbackScan {
             loop.pathOn = false;
             Source alarm = n -> { double t = n / (double) RATE; double cy = t % 4.0; return cy < 3.0 && cy % 1.0 < 0.5 ? 0.1 * sine(3000, n) : 0; };
             loop.run(alarm, 8);
-            long switchAt = loop.n, exposedBefore = loop.exposedSamples;
+            long switchAt = loop.n, exposedBefore = loop.exposedSamples, loud0 = loop.loudSamples, loudC = 0;
             loop.pathOn = true;
             long firstConfirm = -1;
             while (loop.n < switchAt + 30L * RATE && !loop.p.feedbackStopRequested()) {
                 loop.block(SILENT);
                 int st = loop.p.feedbackState();
-                if (firstConfirm < 0 && (st == 2 || st == 4 || loop.p.feedbackStopRequested())) firstConfirm = loop.n;
+                if (firstConfirm < 0 && (st == 2 || st == 4 || loop.p.feedbackStopRequested())) { firstConfirm = loop.n; loudC = loop.loudSamples; }
             }
+            LOUDS.add(((firstConfirm < 0 ? loop.loudSamples : loudC) - loud0) / (double) RATE);
             double conf = firstConfirm < 0 ? Double.NaN : (firstConfirm - switchAt) / (double) RATE;
             double exp = (loop.exposedSamples - exposedBefore) / (double) RATE;
             if (!Double.isNaN(conf)) confirm.add(conf);
@@ -917,7 +929,7 @@ public final class FeedbackScan {
             }, c[2]);
             stopBefore[i] = loop.p.feedbackStopRequested();
             before[i] = loop.p.feedbackEventCount();
-            long switchAt = loop.n, exposedBefore = loop.exposedSamples;
+            long switchAt = loop.n, exposedBefore = loop.exposedSamples, loud0 = loop.loudSamples, loudC = 0;
             loop.pathOn = true;
             // A state left over from a false confirmation of the alarm is not a confirmation of the howl.
             boolean idleSeen = false;
@@ -927,8 +939,9 @@ public final class FeedbackScan {
                 int st = loop.p.feedbackState();
                 boolean conf = st == 2 || st == 4 || loop.p.feedbackStopRequested();
                 if (!conf) idleSeen = true;
-                if (first < 0 && idleSeen && conf) first = loop.n;
+                if (first < 0 && idleSeen && conf) { first = loop.n; loudC = loop.loudSamples; }
             }
+            LOUDS.add(((first < 0 ? loop.loudSamples : loudC) - loud0) / (double) RATE);
             confirm[i] = first < 0 ? Double.NaN : (first - switchAt) / (double) RATE;
             exposure[i] = (loop.exposedSamples - exposedBefore) / (double) RATE;
             resolved[i] = loop.p.feedbackStopRequested() || loop.n - loop.lastExposed > RATE;
@@ -983,6 +996,7 @@ public final class FeedbackScan {
                     Double.parseDouble(args[4]), Double.parseDouble(args[5]), Double.parseDouble(args[6])); break;
             default: throw new IllegalArgumentException(mode);
         }
+        if (!LOUDS.isEmpty()) System.out.printf(Locale.ROOT, "LOUD unconfirmed howl above -18 dBFS: p90 %.2f max %.2f s, > 3 s: %d of %d%n", pct(LOUDS, 90), pct(LOUDS, 100), LOUDS.stream().filter(v -> v > 3).count(), LOUDS.size());
         System.out.printf(Locale.ROOT, "(%.0f s wall)%n", (System.nanoTime() - t0) / 1e9);
     }
 }
