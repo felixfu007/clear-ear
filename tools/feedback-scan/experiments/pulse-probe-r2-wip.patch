@@ -1,9 +1,9 @@
-WIP (backlog #13, round 2, stage 1) - NOT product code, NOT accepted. Diff against AudioProcessor.java at 1cb534d; supersedes pulse-probe-wip.patch.
+WIP (backlog #13, round 2, stage 2) - NOT product code, NOT accepted. Diff against AudioProcessor.java at 1cb534d; supersedes pulse-probe-wip.patch.
 Defaults are the reported candidate (50 ms pulse). One pulse can no longer count twice; an informative pulse without a dip cancels earlier matches;
-the drop and the return must both be edges; a confirmation is retracted only by an informative contradiction.
+the drop and the return must both be edges, and every informative frame inside the predicted dip must drop (UD); a confirmation is retracted only by an informative contradiction.
 --- a/AudioProcessor.java
 +++ b/AudioProcessor.java
-@@ -258,6 +258,121 @@
+@@ -258,6 +258,125 @@
       */
      static final float FREQ_PRESENCE_ESCAPE = 0.85f;
      static final float FREQ_PRESENCE_TAU_SECONDS = 0.4f;
@@ -105,6 +105,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
 +            if (down > -ED || up < ED) return;
 +        }
 +        if (c > -(pulseRef < -6f && j >= 3 ? CU : CM) || j >= PL && Math.min(in - before, in - after) < -(DP + CX)) return;
++        if (UD > 0 && eInMax(j, pulseAt + j + 2, PL - 2) - Math.min(before, after) > -UD) return;
 +        if (natVeto(j)) return;
 +        int h = Math.max(prevHits(j), Math.max(prevHits(j - 1), prevHits(j + 1)));
 +        hits[j] = h + 1;
@@ -118,6 +119,9 @@ the drop and the return must both be edges; a confirmation is retracted only by 
 +    final int[] lastHit=new int[80];
 +    /** Matches at lag j from EARLIER pulses only: one pulse can never count twice. */
 +    private int prevHits(int j) { if (CS == 1 && lastHit[j] < pulses - 1 || CS == 2 && lastMiss[j] > lastHit[j]) return 0; return lastHit[j] == pulses && hits[j] > 0 ? hits[j] - 1 : hits[j]; }
++    static final float UD=F("UD",4);
++    /** Largest e_j of the informative frames inside the predicted dip: in a loop every one of them drops. */
++    private float eInMax(int j, int from, int n) { float m = -200f, f = Math.max(pulseRef - RD, -60f); for (int i = 0; i < n; i++) if (lev[from + i - j] >= f) m = Math.max(m, lev[from + i] - lev[from + i - j]); return m; }
 +    static final float LD=F("LD",0);
 +    static final int CS=I("CS",2); static final float MS=F("MS",4); private final int[] lastMiss=new int[80]; private int baseLag=-1; private boolean contra() { for (int k = Math.max(1, baseLag - 1); k <= Math.min(maxLagFrames, baseLag + 1); k++) if (lastMiss[k] == 0 || lastMiss[k] < lastHit[k]) return false; return true; }
 +    private int informative(int j, int from, int n) { int k = 0; float f = Math.max(pulseRef - RD, -60f); for (int i = 0; i < n; i++) if (lev[from + i - j] >= f) k++; return k; } static final float CU=F("CU",14);
@@ -125,7 +129,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
  
      /**
       * Immutable control snapshot published by the UI. Values are stored as given;
-@@ -520,7 +635,7 @@
+@@ -520,7 +639,7 @@
                  (STOP_PERSISTENT_SECONDS + LOOP_ALLOWANCE_SECONDS) * (double) sampleRate);
          repeatWindowSamples = Math.round(STOP_REPEAT_WINDOW_SECONDS * (double) sampleRate);
          reprobeSamples = Math.round(REPROBE_SECONDS * (double) sampleRate);
@@ -134,7 +138,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
          histBin = new int[histFrames];
          histPeak = new float[histFrames];
          histMean = new float[histFrames];
-@@ -737,7 +852,7 @@
+@@ -737,7 +856,7 @@
          for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
              if (memBin[i] < 0) continue;
              boolean present = candidate && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE;
@@ -143,7 +147,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
              if (present) {
                  memLastSeen[i] = clock;
                  memMisses[i] = 0;
-@@ -748,6 +863,13 @@
+@@ -748,6 +867,13 @@
                  memBin[i] = -1;
              }
          }
@@ -157,7 +161,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
          switch (feedbackState) {
              case FEEDBACK_IDLE:
                  if (judged && armedBin >= 0 && Math.abs(bin - armedBin) <= LOCK_BIN_TOLERANCE
-@@ -790,6 +912,13 @@
+@@ -790,6 +916,13 @@
                      reprobeBin = -1;
                      reprobeFailures = 0;
                  }
@@ -171,7 +175,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
                  if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)
                          && rememberedQuiet(d, bin)) {
                      // Frequency memory: a new onset of a recently external frequency that is
-@@ -821,9 +950,11 @@
+@@ -821,9 +954,11 @@
                      setDuckFloor(probeDeep ? DUCK_REPROBE_GAIN : (float) Math.pow(10, -firstProbeDepthDb / 20));
                      duckDown = true;
                      probeCount++;
@@ -183,7 +187,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
                  // DOWN stage. In a feedback loop L(t) = L(t - D) + loop gain, so at lag j = D
                  // the loop-difference e_j[s] = L[s] - L[s - j] is smooth (multi-mode beating
                  // has period D and cancels) and drops by the duck depth exactly at s = j.
-@@ -914,8 +1045,13 @@
+@@ -914,8 +1049,13 @@
                          if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(d, trackBin)
                                  && preWindowSteady(trackBin, frameIndex, (int) loopDelay)) {
                              startVerification(STOP_PERSISTENT, (int) loopDelay, false);
@@ -199,7 +203,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
                              // Self-modulated (or backed-off) tone: no stop; let the duck
                              // recover so an alarm stays audible.
                              probeDeep = false;
-@@ -985,6 +1121,7 @@
+@@ -985,6 +1125,7 @@
      private boolean rememberedQuiet(FeedbackDetector d, int bin) {
          for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
              if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) {
@@ -207,7 +211,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
                  if (memPresence[i] >= FREQ_PRESENCE_ESCAPE) return false;
                  float level = d.binLevelDb(bin);
                  if (!memOnset[i]) {
-@@ -993,7 +1130,8 @@
+@@ -993,7 +1134,8 @@
                      return true;
                  }
                  memOnsetMin[i] = Math.min(memOnsetMin[i], level);
@@ -217,7 +221,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
              }
          }
          return false;
-@@ -1025,7 +1163,7 @@
+@@ -1025,7 +1167,7 @@
                  }
                  if (memLastSeen[i] < memLastSeen[slot]) slot = i;
              }
@@ -226,7 +230,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
              memOnset[slot] = false;
          }
          memBin[slot] = bin;
-@@ -1035,7 +1173,7 @@
+@@ -1035,7 +1177,7 @@
      /** A confirmation on {@code bin}: it is feedback, so forget it as external. */
      private void forget(int bin) {
          for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
@@ -235,7 +239,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
          }
      }
  
-@@ -1048,6 +1186,11 @@
+@@ -1048,6 +1190,11 @@
       * "external" and an S-a release also end here (same tone lock and back-off).
       */
      private void probeExternal() {
@@ -247,7 +251,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
          pendingMemBin = trackBin; // remembered only if it ends soon (beep-like), see IDLE
          feedbackState = FEEDBACK_IDLE;
          duckDown = false;
-@@ -1088,6 +1231,7 @@
+@@ -1088,6 +1235,7 @@
                  recomputeGainTarget();
              }
              boolean gone = armedTone && armedGone;
@@ -255,7 +259,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
              enterHold();
              if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(detector, trackBin)
                      && preWindowSteady(trackBin, probeStartFrame, (int) loopDelay)) {
-@@ -1103,10 +1247,15 @@
+@@ -1103,10 +1251,15 @@
          enterHold();
      }
  
@@ -273,7 +277,7 @@ the drop and the return must both be edges; a confirmation is retracted only by 
          confirmOlder = confirmNewer;
          confirmNewer = clock;
          eventCount++;
-@@ -1350,6 +1499,7 @@
+@@ -1350,6 +1503,7 @@
          armedGone = false;
          if (pendingEvent) {
              resolvePending(true);
