@@ -1,0 +1,283 @@
+WIP (backlog #13, round 2, stage 1) - NOT product code, NOT accepted. Diff against AudioProcessor.java at 1cb534d; supersedes pulse-probe-wip.patch.
+Defaults are the reported candidate (50 ms pulse). One pulse can no longer count twice; an informative pulse without a dip cancels earlier matches;
+the drop and the return must both be edges; a confirmation is retracted only by an informative contradiction.
+--- a/AudioProcessor.java
++++ b/AudioProcessor.java
+@@ -258,6 +258,121 @@
+      */
+     static final float FREQ_PRESENCE_ESCAPE = 0.85f;
+     static final float FREQ_PRESENCE_TAU_SECONDS = 0.4f;
++    static int I(String k,int d){return Integer.getInteger(k,d);} static float F(String k,double d){return Float.parseFloat(System.getProperty(k,""+d));}
++    static final int PL=I("PL",10), NB=I("NB",4), NA=I("NA",4), NP=I("NP",4), NH=I("NH",2), JM=I("JM",4), JR=I("JR",6), UN=I("UN",1), RT=I("RT",1);
++    static final float DP=F("DP",24), CM=F("CM",8), CX=F("CX",8), W1=F("W1",0.25), W2=F("W2",0.25);
++    final float[] lev=new float[600]; int levN, pulseAt, pulses, lastPresent; final int[] hits=new int[80]; boolean pulseOpen; private int rng=0x2545F491;
++    private final long[] memNext=new long[FREQ_MEMORY_SLOTS]; private final int[] memFail=new int[FREQ_MEMORY_SLOTS]; private int baseBin=-1;
++    static final java.util.concurrent.atomic.AtomicLongArray XC=new java.util.concurrent.atomic.AtomicLongArray(400);
++    static { if (Boolean.getBoolean("hist")) Runtime.getRuntime().addShutdownHook(new Thread(() -> { StringBuilder b=new StringBuilder("HIST "); for(int i=0;i<400;i++) if(XC.get(i)>0) b.append(i).append(':').append(XC.get(i)).append(' '); System.out.println(b);})); }
++    int jitter(){ rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5; return JM + (rng >>> 8) % Math.max(1, JR); }
++    private void pulseProbeStart() {
++        { int i = slotOf(trackBin); trackRefuted = i >= 0 ? memRef[i] : 0; } java.util.Arrays.fill(hits, 0); java.util.Arrays.fill(lastHit, 0); java.util.Arrays.fill(lastMiss, 0); levN = 0; pulses = 0; interrupted = false; lev[levN++] = detector.binLevelDb(trackBin); lastPresent = 0; pulseAt = jitter();
++    }
++    private float eMean(int j, int from, int n) { float m = 0; for (int i = 0; i < n; i++) m += lev[from + i] - lev[from + i - j]; return m / n; }
++    static final float RD=F("RD",35); private float pulseRef; private boolean anyHit;
++    private float eIn(int j, int from, int n) { float m = 0; int k = 0; for (int i = 0; i < n; i++) if (lev[from + i - j] >= pulseRef - RD) { m += lev[from + i] - lev[from + i - j]; k++; } return k > 0 ? m / k : eMean(j, from, n); }
++    static final int RF=I("RF",2), NHX=I("NHX",2); private int trackRefuted;
++    private final int[] memRef=new int[FREQ_MEMORY_SLOTS];
++    private int slotOf(int bin) { for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) return i; return -1; }
++    private void refute() { if (pendingEvent) { armedBin = -1; armedGone = false; resolvePending(true); } retractBase(); remember(trackBin); int i = slotOf(trackBin); if (i >= 0) memRef[i]++; }
++    // natural (no-pulse) contrast statistics
++    static final int NT=128, NMIN=I("NMIN",15), NSET=I("NSET",3), NTAU=I("NTAU",150), NAT=I("NAT",1);
++    static final float FN=F("FN",0.05), CN=F("CN",8);
++    private final float[] tl=new float[NT]; private long tlN, tlClean; private int natBin=-1, natOther; private float natN; private final float[] natH=new float[80];
++    private float te(int j, long from, int n) { float m = 0; for (int i = 0; i < n; i++) m += tl[(int) ((from + i) % NT)] - tl[(int) ((from + i - j) % NT)]; return m / n; }
++    private void natural(FeedbackDetector d, boolean cand, int bin) {
++        if (natBin >= 0 && (!cand || Math.abs(bin - natBin) <= LOCK_BIN_TOLERANCE)) natOther = 0; 
++        else if (natBin < 0 && cand || ++natOther >= 4) { natBin = bin; natOther = 0; natN = 0; java.util.Arrays.fill(natH, 0); java.util.Arrays.fill(natM, 0); tlN = 0; tlClean = 0; }
++        if (natBin < 0) return;
++        tl[(int) (tlN % NT)] = d.binLevelDb(natBin); long t = tlN++;
++        if (Math.abs(duck - natDuck) > 0.02f * natDuck || mutePos > 0) tlClean = tlN + NSET;
++        natDuck = duck;
++        // window: [q+j-NB, q+j+PL+2+NA) ending at t; refs back to q-NB
++        long start = Math.max(0, tlClean - NSET + NSET);
++        if (t < start || d.binLevelDb(natBin) < -65 ) return;
++        int jm = 0;
++        for (int j = 1; j <= maxLagFrames; j++) {
++            long q = t - j - PL - 1 - NA;
++            if (q - NB < tlClean) break;
++            jm = j;
++            float in = te(j, q + j + 2, PL - 2), b = te(j, q + j - NB, NB), a = te(j, q + j + PL + 2, NA);
++            natH[j] += ((Math.max(in - b, in - a) <= -CN ? 1f : 0f)) ;
++            natM[j] += 1f;
++            if (natM[j] > NTAU) { natM[j] *= 0.5f; natH[j] *= 0.5f; }
++        }
++    }
++    static final float G1=F("G1",1), G2=F("G2",3); private boolean growProbe; private final long[] memNextG=new long[FREQ_MEMORY_SLOTS]; private final int[] memFailG=new int[FREQ_MEMORY_SLOTS];
++    static final int BO=I("BO",0);
++    static final int WP=I("WP",60), EXR=I("EXR",0), AF=I("AF",1); private int lastHitAt;
++    static final int RJ=I("RJ",0), IN=I("IN",0); private boolean interrupted;
++    static final int SH=I("SH",1), SX=I("SX",12); private final int[] pulseAts=new int[16];
++    /** Control test on the probe record itself: the same contrast at the same lag where NO pulse was sent. */
++    private boolean sham(int j, int t) {
++        for (int q = NB; q + j + PL + 2 + NA <= t + 1; q++) {
++            boolean near = false;
++            for (int k = 0; k < pulses; k++) if (Math.abs(q - pulseAts[k]) <= SX) near = true;
++            if (near) continue;
++            float in = eMean(j, q + j + 2, PL - 2);
++            if (Math.max(in - eMean(j, q + j - NB, NB), in - eMean(j, q + j + PL + 2, NA)) <= -CN) return true;
++        }
++        return false;
++    }
++    static final boolean DBG=Boolean.getBoolean("dbg"); final StringBuilder dbg=new StringBuilder();
++    private void dump(int j,int t){ dbg.append(String.format("    CONF t=%.3f start=%.3f j=%d pulses=%d bin=%d natM=%.0f natH=%.0f intr=%b at",clock/48000.0,probeStart/48000.0,j,pulses,trackBin,natM[j],natH[j],interrupted)); for(int k=0;k<pulses;k++) dbg.append(" "+pulseAts[k]); dbg.append("\n      lev"); for(int i=0;i<=t;i++){ for(int k=0;k<pulses;k++){ if(i==pulseAts[k]) dbg.append(" [P"); if(i==pulseAts[k]+PL) dbg.append(" ]"); if(i==pulseAts[k]+j) dbg.append(" {"); if(i==pulseAts[k]+j+PL) dbg.append(" }");} dbg.append(" "+Math.round(lev[i])); } dbg.append("\n"); }
++    static final int GP=I("GP",12);
++    /** A silence in the probe record longer than our own pulse can cause: the tone stops by itself. */
++    private boolean gapSeen(int t) { int run = 0; for (int i = 0; i <= t; i++) { run = lev[i] < pulseRef - 15 ? run + 1 : 0; if (run >= GP) return true; } return false; }
++    static final int EI=I("EI",0);
++    static final float ED=F("ED",6);
++    static final int PT=I("PT",1);
++    static final int PR=I("PR",1), CQ=I("CQ",1); private final boolean[] confLag=new boolean[80];
++    private final float[] natM=new float[80];
++    private float natDuck = 1f;
++    static final int CW=I("CW",2), VW=I("VW",0), AG=I("AG",1);
++    private boolean natural(int j, int w) { for (int k = Math.max(1, j - Math.min(w, j / 4)); k <= Math.min(maxLagFrames, j + Math.min(w, j / 4)); k++) if (!(natM[k] >= NMIN && natH[k] > FN * natM[k])) return false; return true; }
++    private boolean natVeto(int j) { if (VW > 0) return Math.abs(trackBin - natBin) <= LOCK_BIN_TOLERANCE && natural(j, VW); return NAT > 0 && Math.abs(trackBin - natBin) <= LOCK_BIN_TOLERANCE && natM[j] >= NMIN && natH[j] > FN * natM[j]; }
++    private void pulseProbeStep(FeedbackDetector d, boolean present) {
++        int t = levN;
++        if (t >= lev.length) { probeExternal(); return; }
++        lev[levN++] = d.binLevelDb(trackBin);
++        if (present || PR > 0 && tonePresent(d, trackBin)) lastPresent = t;
++        if (t == pulseAt && pulses > 0 && !tonePresent(d, trackBin)) {
++            if (t - lastHitAt > WP) { if (DBG) { dbg.append("W"); dump(1,t); } if (EXR > 0 && baseBin >= 0 && Math.abs(trackBin - baseBin) <= LOCK_BIN_TOLERANCE) refute(); probeExternal(); return; }
++            if (RJ > 0) pulseAt = t + jitter(); else pulseAt++; interrupted = true; return;
++        }
++        if (LD > 0 && t == pulseAt && t < lev.length - 200) { float mx = -200f; for (int i = Math.max(0, t - 40); i < t; i++) mx = Math.max(mx, lev[i]); if (lev[t] < mx - LD) { pulseAt++; return; } }
++        if (t == pulseAt) { pulseRef = -200f; for (int i = 1; i <= NB; i++) pulseRef = Math.max(pulseRef, lev[t - i]); duckRampUp = false; setDuckFloor((float) Math.pow(10, -DP / 20)); duckDown = true; pulseAts[pulses] = t; pulses++; return; }
++        if (t == pulseAt + PL) { float st = duckStep; duckFloor = 1f; duckStep = st; duckRampUp = true; }
++        int j = t - pulseAt - PL - 1 - NA;
++        if (j < 1 || t < pulseAt) return;
++        if (j > maxLagFrames) { if (DBG) { dbg.append("X"); dump(1,t); } if (RF > 0 && baseBin >= 0 && Math.abs(trackBin - baseBin) <= LOCK_BIN_TOLERANCE && (RF == 1 || contra())) refute(); probeExternal(); return; }
++        float in = eIn(j, pulseAt + j + 2, PL - 2), before = eMean(j, pulseAt + j - NB, NB), after = eMean(j, pulseAt + j + PL + 2, NA);
++        float c = Math.max(in - before, in - after);
++        if (c > -MS && informative(j, pulseAt + j + 2, PL - 2) >= PL / 2 && lev[pulseAt + j + PL + 2] > -60f) lastMiss[j] = pulses;
++        if (AF > 0 && j >= PL) { float am = -200f; for (int i = 0; i < NA; i++) am = Math.max(am, lev[pulseAt + j + PL + 2 + i]); if (am < pulseRef - RD) return; }
++        if (ED > 0 && j >= PL && (EI == 0 || interrupted || gapSeen(t))) {
++            float down = eMean(j, pulseAt + j + 2, 2) - eMean(j, pulseAt + j - 2, 2), up = eMean(j, pulseAt + j + PL + 2, 2) - eMean(j, pulseAt + j + PL - 2, 2);
++            if (down > -ED || up < ED) return;
++        }
++        if (c > -(pulseRef < -6f && j >= 3 ? CU : CM) || j >= PL && Math.min(in - before, in - after) < -(DP + CX)) return;
++        if (natVeto(j)) return;
++        int h = Math.max(prevHits(j), Math.max(prevHits(j - 1), prevHits(j + 1)));
++        hits[j] = h + 1;
++        lastHit[j] = pulses;
++        if (hits[j] >= (trackRefuted > 0 ? NHX : NH) + (IN > 0 && interrupted && (j >= PL || IN > 1) ? 1 : 0)) {
++            if (SH > 0 && sham(j, t)) { hits[j] = 0; return; } if (DBG) dump(j,t); XC.incrementAndGet(j); XC.incrementAndGet(100+pulses); loopDelay = j; if (baseBin < 0 || Math.abs(trackBin - baseBin) > LOCK_BIN_TOLERANCE) java.util.Arrays.fill(confLag, false); confLag[j] = true; baseLag = j; duckRampUp = false; setDuckFloor(DUCK_GAIN); confirm(); return; }
++        if (pulses < NP && t - lastPresent <= PRES) { pulseAt = t + jitter(); lastHitAt = t; }
++    }
++    static { if (true) ; }
++    static final int PRES=I("PRES",18);
++    final int[] lastHit=new int[80];
++    /** Matches at lag j from EARLIER pulses only: one pulse can never count twice. */
++    private int prevHits(int j) { if (CS == 1 && lastHit[j] < pulses - 1 || CS == 2 && lastMiss[j] > lastHit[j]) return 0; return lastHit[j] == pulses && hits[j] > 0 ? hits[j] - 1 : hits[j]; }
++    static final float LD=F("LD",0);
++    static final int CS=I("CS",2); static final float MS=F("MS",4); private final int[] lastMiss=new int[80]; private int baseLag=-1; private boolean contra() { for (int k = Math.max(1, baseLag - 1); k <= Math.min(maxLagFrames, baseLag + 1); k++) if (lastMiss[k] == 0 || lastMiss[k] < lastHit[k]) return false; return true; }
++    private int informative(int j, int from, int n) { int k = 0; float f = Math.max(pulseRef - RD, -60f); for (int i = 0; i < n; i++) if (lev[from + i - j] >= f) k++; return k; } static final float CU=F("CU",14);
++    int hitPulse(int j){ return hits[j]==0?-1:lastHit[j]; }
+ 
+     /**
+      * Immutable control snapshot published by the UI. Values are stored as given;
+@@ -520,7 +635,7 @@
+                 (STOP_PERSISTENT_SECONDS + LOOP_ALLOWANCE_SECONDS) * (double) sampleRate);
+         repeatWindowSamples = Math.round(STOP_REPEAT_WINDOW_SECONDS * (double) sampleRate);
+         reprobeSamples = Math.round(REPROBE_SECONDS * (double) sampleRate);
+-        int histFrames = PRE_WINDOW_FRAMES + probeLevels.length + 8;
++        int histFrames = PRE_WINDOW_FRAMES + probeLevels.length + 608;
+         histBin = new int[histFrames];
+         histPeak = new float[histFrames];
+         histMean = new float[histFrames];
+@@ -737,7 +852,7 @@
+         for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
+             if (memBin[i] < 0) continue;
+             boolean present = candidate && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE;
+-            memPresence[i] += ((present ? 1f : 0f) - memPresence[i]) * memAlpha;
++            memPresence[i] += ((present || PR > 0 && tonePresent(d, memBin[i]) ? 1f : 0f) - memPresence[i]) * memAlpha;
+             if (present) {
+                 memLastSeen[i] = clock;
+                 memMisses[i] = 0;
+@@ -748,6 +863,13 @@
+                 memBin[i] = -1;
+             }
+         }
++        if (memorySamples > 0) {
++            natural(d, candidate, bin);
++            if (CQ > 0 && baseBin >= 0 && (feedbackState == FEEDBACK_IDLE || feedbackState == FEEDBACK_CONFIRMED) && Math.abs(natBin - baseBin) <= LOCK_BIN_TOLERANCE)
++                for (int j = 1; j <= maxLagFrames; j++) if (confLag[j] && natural(j, CW)) {
++                    int keep = trackBin; trackBin = baseBin; armedBin = -1; armedGone = false; if (pendingEvent) resolvePending(true); refute(); trackBin = keep; if (feedbackState == FEEDBACK_CONFIRMED) { probeDeep = false; probeExternal(); } XC.incrementAndGet(200); break;
++                }
++        }
+         switch (feedbackState) {
+             case FEEDBACK_IDLE:
+                 if (judged && armedBin >= 0 && Math.abs(bin - armedBin) <= LOCK_BIN_TOLERANCE
+@@ -790,6 +912,13 @@
+                     reprobeBin = -1;
+                     reprobeFailures = 0;
+                 }
++                if (PT > 0 && !judged && memorySamples > 0 && lockBin < 0) {
++                    for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) if (memBin[i] >= 0 && memPresence[i] >= FREQ_PRESENCE_ESCAPE
++                            && clock >= memNext[i] && tonePresent(d, memBin[i])
++                            && d.binLevelDb(memBin[i]) + outputOffsetDb(memBin[i]) >= FeedbackDetector.OUTPUT_GATE_DB) {
++                        judged = true; bin = memBin[i]; break;
++                    }
++                }
+                 if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)
+                         && rememberedQuiet(d, bin)) {
+                     // Frequency memory: a new onset of a recently external frequency that is
+@@ -821,9 +950,11 @@
+                     setDuckFloor(probeDeep ? DUCK_REPROBE_GAIN : (float) Math.pow(10, -firstProbeDepthDb / 20));
+                     duckDown = true;
+                     probeCount++;
++                    if (memorySamples > 0) { duckDown = false; pulseProbeStart(); }
+                 }
+                 break;
+             case FEEDBACK_PROBE: {
++                if (memorySamples > 0) { pulseProbeStep(d, candidate && Math.abs(bin - trackBin) <= LOCK_BIN_TOLERANCE); break; }
+                 // DOWN stage. In a feedback loop L(t) = L(t - D) + loop gain, so at lag j = D
+                 // the loop-difference e_j[s] = L[s] - L[s - j] is smooth (multi-mode beating
+                 // has period D and cancels) and drops by the duck depth exactly at s = j.
+@@ -914,8 +1045,13 @@
+                         if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(d, trackBin)
+                                 && preWindowSteady(trackBin, frameIndex, (int) loopDelay)) {
+                             startVerification(STOP_PERSISTENT, (int) loopDelay, false);
+-                        } else if (clock - persistentSince >= preWaitSamples && !pendingEvent
+-                                && armedBin < 0) {
++                        } else if (clock - persistentSince >= preWaitSamples && (UN > 0 && memorySamples > 0 || !pendingEvent
++                                && armedBin < 0)) {
++                            if (UN > 0 && memorySamples > 0) {
++                                armedBin = -1; armedGone = false;
++                                if (pendingEvent) resolvePending(true);
++                                refute();
++                            }
+                             // Self-modulated (or backed-off) tone: no stop; let the duck
+                             // recover so an alarm stays audible.
+                             probeDeep = false;
+@@ -985,6 +1121,7 @@
+     private boolean rememberedQuiet(FeedbackDetector d, int bin) {
+         for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
+             if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) {
++                if (W1 > 0 && clock < memNext[i]) return true;
+                 if (memPresence[i] >= FREQ_PRESENCE_ESCAPE) return false;
+                 float level = d.binLevelDb(bin);
+                 if (!memOnset[i]) {
+@@ -993,7 +1130,8 @@
+                     return true;
+                 }
+                 memOnsetMin[i] = Math.min(memOnsetMin[i], level);
+-                return level < memOnsetMin[i] + FREQ_RISE_ESCAPE_DB;
++                if (level >= memOnsetMin[i] + FREQ_RISE_ESCAPE_DB && clock >= memNextG[i]) { growProbe = true; return false; }
++                return true;
+             }
+         }
+         return false;
+@@ -1025,7 +1163,7 @@
+                 }
+                 if (memLastSeen[i] < memLastSeen[slot]) slot = i;
+             }
+-            memPresence[slot] = 0f;
++            memRef[slot] = 0; memPresence[slot] = 0f; memFail[slot] = 0; memNextG[slot] = 0; memFailG[slot] = 0; memNext[slot] = 0;
+             memOnset[slot] = false;
+         }
+         memBin[slot] = bin;
+@@ -1035,7 +1173,7 @@
+     /** A confirmation on {@code bin}: it is feedback, so forget it as external. */
+     private void forget(int bin) {
+         for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
+-            if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) memBin[i] = -1;
++            if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE && memRef[i] == 0) memBin[i] = -1;
+         }
+     }
+ 
+@@ -1048,6 +1186,11 @@
+      * "external" and an S-a release also end here (same tone lock and back-off).
+      */
+     private void probeExternal() {
++        for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) if (memBin[i] >= 0 && Math.abs(trackBin - memBin[i]) <= LOCK_BIN_TOLERANCE)
++{            if (growProbe) memNextG[i] = clock + (long) (Math.min(G2, G1 * (1 << Math.min(memFailG[i]++, 8))) * sampleRate);
++            memNext[i] = clock + (long) (Math.min(W2, W1 * (1 << Math.min(memFail[i]++, 8))) * sampleRate); }
++        growProbe = false;
++        if (BO == 0) remember(trackBin);
+         pendingMemBin = trackBin; // remembered only if it ends soon (beep-like), see IDLE
+         feedbackState = FEEDBACK_IDLE;
+         duckDown = false;
+@@ -1088,6 +1231,7 @@
+                 recomputeGainTarget();
+             }
+             boolean gone = armedTone && armedGone;
++            if (AG > 0 && gone && memorySamples > 0) loopDelay = armedLag;
+             enterHold();
+             if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(detector, trackBin)
+                     && preWindowSteady(trackBin, probeStartFrame, (int) loopDelay)) {
+@@ -1103,10 +1247,15 @@
+         enterHold();
+     }
+ 
++    private void retractBase() {
++        if (cancelPolicy == MUTE_CANCEL_RETRACT && baseBin >= 0 && Math.abs(trackBin - baseBin) <= LOCK_BIN_TOLERANCE) {
++            capDb = prevCapDb; capActive = prevCapActive; baseBin = -1; recomputeGainTarget();
++        }
++    }
+     /** Counts a confirmed event and caps the makeup gain 6 dB lower (policy permitting). */
+     private void countEvent() {
+-        prevCapDb = capDb;
+-        prevCapActive = capActive;
++        if (RT == 0 || memorySamples <= 0 || baseBin < 0 || Math.abs(trackBin - baseBin) > LOCK_BIN_TOLERANCE) { prevCapDb = capDb; prevCapActive = capActive; }
++        baseBin = trackBin;
+         confirmOlder = confirmNewer;
+         confirmNewer = clock;
+         eventCount++;
+@@ -1350,6 +1499,7 @@
+         armedGone = false;
+         if (pendingEvent) {
+             resolvePending(true);
++            if (RT > 0 && memorySamples > 0) refute();
+         } else if (cancelPolicy == MUTE_CANCEL_RETRACT) {
+             capDb = prevCapDb;
+             capActive = prevCapActive;
