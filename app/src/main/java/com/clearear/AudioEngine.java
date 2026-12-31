@@ -64,6 +64,8 @@ final class AudioEngine {
     private volatile AudioTrack track;
     private NoiseSuppressorController.Effect noiseSuppressor;
     private boolean callbackRegistered;
+    /** Audio thread only (the guard itself accepts reports from the platform's thread). */
+    private MicSilenceGuard micSilenceGuard;
     // Written once on the audio thread in run(); read there and by the device/routing
     // callbacks on the main thread, so they must be volatile for visibility.
     private volatile AudioDeviceInfo output;
@@ -170,6 +172,12 @@ final class AudioEngine {
             }
             if (noiseSuppressionRequested) enableNoiseSuppressor(recorder);
             recorder.addOnRoutingChangedListener(micRoutingListener, main);
+            // Backlog #20: registered before startRecording() so no change is missed.
+            // Below API 29 the platform cannot report silencing (null source: no detection).
+            micSilenceGuard = new MicSilenceGuard(
+                    Build.VERSION.SDK_INT >= 29 ? new MicSilenceSource29(recorder) : null,
+                    this::stopForSilencedMic);
+            micSilenceGuard.start();
             track = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -238,6 +246,21 @@ final class AudioEngine {
                     + tuner.currentFrames() + " (initial " + initialFrames + ")"
                     + " underruns=" + track.getUnderrunCount()
                     + " performanceMode=" + performanceModeName(track.getPerformanceMode()));
+            // Still silence only: catch a microphone that was already silenced at start. This
+            // is the only synchronous query; from here on the callback clears running, which
+            // the loop below checks after each read and, under trackLock, before each write.
+            MicSilenceGuard.State micState = micSilenceGuard.checkNow();
+            if (micState == MicSilenceGuard.State.SILENCED) {
+                // The callback thread may have claimed the report but not yet taken
+                // trackLock, leaving running true. Stop here too (idempotent: the first
+                // stop reason wins) so the run never continues and the reason is kept.
+                stopForSilencedMic();
+                return;
+            }
+            if (!running) return;
+            if (micState == MicSilenceGuard.State.UNKNOWN) {
+                android.util.Log.i(TAG, "Microphone silencing state unknown at start; continuing");
+            }
             routeVerified = true;
             if (!correctRoute() || !correctMic()) throw new IllegalStateException("音訊路由已變更。");
             main.post(listener::onStarted);
@@ -434,6 +457,11 @@ final class AudioEngine {
             noiseSuppressor = null;
             cleanup.run("NoiseSuppressor 資源清理失敗。", currentNoiseSuppressor::release);
         }
+        MicSilenceGuard currentGuard = micSilenceGuard;
+        if (currentGuard != null) {
+            micSilenceGuard = null;
+            cleanup.run("麥克風使用狀態監聽器清理失敗。", currentGuard::close);
+        }
         AudioRecord currentRecorder = recorder;
         if (currentRecorder != null) {
             cleanup.run("麥克風路由監聽器清理失敗。",
@@ -521,6 +549,16 @@ final class AudioEngine {
                         };
                     }
                 });
+    }
+
+    /**
+     * Any thread (normally the platform's recording-callback thread). Does nothing once a
+     * stop is under way, so our own stop is never reported as a silenced microphone.
+     */
+    private void stopForSilencedMic() {
+        synchronized (trackLock) {
+            if (running) stop(MicSilenceGuard.STOPPED);
+        }
     }
 
     /**
