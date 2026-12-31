@@ -29,7 +29,7 @@ final class AudioEngine {
         void onStopped(String reason, NoiseSuppressorController.Failure noiseSuppressorFailure);
 
         /**
-         * Main thread, backlog #22 (notice only, the sound is never changed): one
+         * Main thread, backlog #22 notice (this event itself changes no sound): one
          * narrow-band tone has been sounding in the output for
          * {@link SustainedToneMonitor#HOLD_SECONDS} ({@code sounding} true), or that tone
          * has ended (false). It may be feedback or an external sound such as an alarm.
@@ -37,6 +37,25 @@ final class AudioEngine {
          * called once a stop is under way, so onStopped must clear any notice itself.
          */
         default void onSustainedTone(boolean sounding, int frequencyHz) {
+        }
+
+        /**
+         * Main thread, backlog #22 M2: one tone has lasted about 5 s (feedback or an outside
+         * sound such as a continuous alarm). {@code alreadyZero} false: the applied gain is
+         * ramping to 0 dB and stays there for this run until {@link AudioEngine#restoreGain};
+         * the user's setting is unchanged, and moving it is not heard before a restore.
+         * True: the setting is 0 dB, so nothing was changed. Never called once a stop is
+         * under way; a new start begins without lowering.
+         */
+        default void onAutoLowered(boolean alreadyZero, int frequencyHz) {
+        }
+
+        /**
+         * Main thread: the gain is ramping back to the current setting after
+         * {@link AudioEngine#restoreGain}. {@code canLowerAgain} false: it will not be
+         * lowered automatically again in this run.
+         */
+        default void onAutoLowerRestored(boolean canLowerAgain) {
         }
     }
 
@@ -66,6 +85,8 @@ final class AudioEngine {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicReference<AudioProcessor.Controls> controls;
     private final Object trackLock = new Object();
+    /** One per engine, i.e. per run: a new start is never lowered. */
+    private final AutoLower autoLower = new AutoLower();
     private volatile boolean running = true;
     private volatile String stopReason;
     /** Set under trackLock when an Error escapes pause/flush in {@link #stop}. */
@@ -320,11 +341,18 @@ final class AudioEngine {
                     if (written == 0) Thread.sleep(2);
                 }
                 // Backlog #22: read-only look at what was just written, outside trackLock.
-                // Only the 2.5 s notice is used; the 5 s LONG_CHANGED report is reserved for M2.
-                if (running && (toneMonitor.process(stereo, count, snapshot.gainDb)
-                        & SustainedToneMonitor.NOTICE_CHANGED) != 0) {
-                    postSustainedTone(toneMonitor.state() == SustainedToneMonitor.State.SUSTAINED,
-                            toneMonitor.frequencyHz());
+                // The 5 s point may lower the gain from the next block on (never louder).
+                if (running) {
+                    int changed = toneMonitor.process(samples, stereo, count, snapshot.gainDb,
+                            processor.autoLoweredDb());
+                    if ((changed & SustainedToneMonitor.NOTICE_CHANGED) != 0) {
+                        postSustainedTone(toneMonitor.state() == SustainedToneMonitor.State.SUSTAINED,
+                                toneMonitor.frequencyHz());
+                    }
+                    AutoLower.Event event = autoLower.step(processor, toneMonitor, changed);
+                    if (event != AutoLower.Event.NONE) {
+                        postAutoLower(event, toneMonitor.longFrequencyHz(), autoLower.canLowerAgain());
+                    }
                 }
                 RuntimeException monitorFailure = toneMonitor.takeFailure();
                 if (monitorFailure != null) { // at most once per run
@@ -540,6 +568,24 @@ final class AudioEngine {
         main.post(() -> {
             if (running) listener.onSustainedTone(sounding, frequencyHz);
         });
+    }
+
+    /** Audio thread; only on an actual event. Drops late events. */
+    private void postAutoLower(AutoLower.Event event, int frequencyHz, boolean canLowerAgain) {
+        main.post(() -> {
+            if (!running) return;
+            if (event == AutoLower.Event.RESTORED) listener.onAutoLowerRestored(canLowerAgain);
+            else listener.onAutoLowered(event == AutoLower.Event.ALREADY_ZERO, frequencyHz);
+        });
+    }
+
+    /**
+     * Any thread, never blocks: undoes an automatic lowering. The audio thread ramps the gain
+     * back to the current setting (clamped as always) in about 1 s and then reports
+     * {@link Listener#onAutoLowerRestored}. Ignored while the gain is not lowered.
+     */
+    void restoreGain() {
+        autoLower.requestRestore();
     }
 
     private void postStopped(String runFailure, AudioCleanup.Failures cleanup,

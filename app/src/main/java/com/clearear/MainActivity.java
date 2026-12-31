@@ -68,8 +68,15 @@ public final class MainActivity extends Activity {
     /** First view below the card; its position shows how far the card moved the content. */
     private View belowToneCard;
     private LinearLayout toneCard;
-    private TextView toneFirst, toneSecond, toneLast;
-    private Button toneLower, toneDismiss;
+    private TextView toneTitle, toneFirst, toneSecond, toneLast;
+    private Button toneLower, toneRestore, toneDismiss;
+    /** M2: stays below the card for as long as the gain is held at 0 dB. */
+    private LinearLayout loweredStatus;
+    private TextView loweredText;
+    private Button loweredRestore;
+    private boolean loweredShown;
+    /** Focus the pressed "恢復" button held; moved to the result once the engine confirms. */
+    private boolean restoreSpoken, restoreFocused;
     /** What the card shows now; null while hidden. */
     private SustainedToneCard.View toneShown;
     private long toneChangedAt;
@@ -666,9 +673,9 @@ public final class MainActivity extends Activity {
         toneCard.setBackground(frame);
         toneCard.setVisibility(View.GONE);
 
-        TextView heading = text(SustainedToneCard.T2, 18, Color.rgb(19, 51, 45));
-        heading.setTypeface(null, android.graphics.Typeface.BOLD);
-        toneCard.addView(heading);
+        toneTitle = text(SustainedToneCard.T2, 18, Color.rgb(19, 51, 45));
+        toneTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        toneCard.addView(toneTitle);
         toneFirst = addToneText();
         toneSecond = addToneText();
         toneLast = addToneText();
@@ -695,6 +702,12 @@ public final class MainActivity extends Activity {
         });
         toneCard.addView(toneLower, fullWidth(8));
 
+        toneRestore = confirmButton("");
+        toneRestore.setOnClickListener(v -> {
+            if (toneTapAllowed()) restoreGain(v);
+        });
+        toneCard.addView(toneRestore, fullWidth(8));
+
         toneDismiss = confirmButton(SustainedToneCard.T7);
         toneDismiss.setContentDescription(SustainedToneCard.T7A);
         toneDismiss.setOnClickListener(v -> {
@@ -709,6 +722,45 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams params = fullWidth(0);
         params.bottomMargin = dp(20);
         parent.addView(toneCard, params);
+
+        loweredStatus = new LinearLayout(this);
+        loweredStatus.setOrientation(LinearLayout.VERTICAL);
+        loweredStatus.setVisibility(View.GONE);
+        loweredText = text("", 16, Color.rgb(35, 65, 57));
+        loweredText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_NONE);
+        loweredStatus.addView(loweredText);
+        loweredRestore = confirmButton("");
+        loweredRestore.setOnClickListener(v -> {
+            if (toneTapSettled()) restoreGain(v);
+        });
+        loweredStatus.addView(loweredRestore, fullWidth(8));
+        LinearLayout.LayoutParams statusParams = fullWidth(0);
+        statusParams.bottomMargin = dp(20);
+        parent.addView(loweredStatus, statusParams);
+    }
+
+    /**
+     * M2 "恢復到 +n dB": makes the sound louder, so only on a press, and only if the button
+     * shows the setting that the engine will return to.
+     */
+    private void restoreGain(View pressed) {
+        if (HearingService.CONTROLS.get().gainDb != gain) {
+            syncStoredControls();
+            refreshToneCard();
+            return;
+        }
+        restoreSpoken = pressed.isAccessibilityFocused();
+        restoreFocused = pressed.isFocused();
+        HearingService.TONE_CARD.requestRestore(gain);
+    }
+
+    /** Texts with the current setting; also while a finger is dragging "放大". */
+    private void updateLoweredTexts() {
+        setIfChanged(loweredText, SustainedToneCard.loweredStatus(gain));
+        String restore = SustainedToneCard.restoreButton(gain);
+        if (restore == null) return; // hidden by refreshToneCard
+        setIfChanged(toneRestore, restore);
+        setIfChanged(loweredRestore, restore);
     }
 
     /** Never a live region: TalkBack speech would cover the surroundings (spec §8.1). */
@@ -743,6 +795,7 @@ public final class MainActivity extends Activity {
      * never stores anything.
      */
     private boolean lowerGain() {
+        if (HearingService.TONE_CARD.isAutoLowered()) return false;
         int old = SustainedToneCard.gainInEffect(gain, HearingService.CONTROLS.get().gainDb);
         int lowered = SustainedToneCard.loweredGain(old);
         if (lowered >= old) {
@@ -764,6 +817,7 @@ public final class MainActivity extends Activity {
     /** The user changed "放大" with the slider or conservative mode. */
     private void onGainChanged() {
         HearingService.TONE_CARD.onGainChanged();
+        if (loweredShown) updateLoweredTexts();
         refreshToneCard();
     }
 
@@ -786,21 +840,49 @@ public final class MainActivity extends Activity {
     private void refreshToneCard() {
         if (touching) return;
         SustainedToneCard.View next = HearingService.TONE_CARD.current();
-        if (next == null && toneShown == null) return;
+        boolean lowered = HearingService.TONE_CARD.isAutoLowered();
+        if (next == null && toneShown == null && !lowered && !loweredShown) return;
         keepScrollPosition();
-        if (next != toneShown) toneChangedAt = SystemClock.uptimeMillis();
+        boolean changed = next != toneShown;
+        if (changed || lowered != loweredShown) toneChangedAt = SystemClock.uptimeMillis();
         toneShown = next;
+        loweredShown = lowered;
+        if (!lowered && (next == null || next.kind != SustainedToneCard.Kind.RESTORED)) {
+            restoreSpoken = false; // stopped before the engine confirmed
+            restoreFocused = false;
+        }
+        boolean autoCard = next != null && next.kind == SustainedToneCard.Kind.AUTO_LOWERED;
+        boolean canRestore = lowered && SustainedToneCard.restoreButton(gain) != null;
+        updateLoweredTexts();
+        // One restore button at a time: in the card while it is open, else below it.
+        toneRestore.setVisibility(autoCard && canRestore ? View.VISIBLE : View.GONE);
+        loweredRestore.setVisibility(!autoCard && canRestore ? View.VISIBLE : View.GONE);
+        loweredStatus.setVisibility(lowered ? View.VISIBLE : View.GONE);
         if (next == null) {
             toneCard.setVisibility(View.GONE);
             return;
         }
-        setIfChanged(toneFirst, SustainedToneCard.firstText(next));
-        setIfChanged(toneSecond, SustainedToneCard.secondText(next, gain));
+        int audible = HearingService.TONE_CARD.audibleGain(gain);
+        showText(toneTitle, SustainedToneCard.title(next));
+        setIfChanged(toneFirst, SustainedToneCard.firstText(next, gain));
+        showText(toneSecond, SustainedToneCard.secondText(next, audible));
         toneLast.setVisibility(next.last ? View.VISIBLE : View.GONE);
-        String lower = SustainedToneCard.lowerButton(next, gain);
+        String lower = SustainedToneCard.lowerButton(next, audible);
         if (lower != null) setIfChanged(toneLower, lower);
         toneLower.setVisibility(lower != null ? View.VISIBLE : View.GONE);
         toneCard.setVisibility(View.VISIBLE);
+        if (changed && next.kind == SustainedToneCard.Kind.RESTORED) {
+            // The result of the user's own press, read once like T-8.
+            moveFocus(toneFirst, restoreSpoken, false);
+            if (restoreFocused) toneDismiss.requestFocus();
+            restoreSpoken = false;
+            restoreFocused = false;
+        }
+    }
+
+    private static void showText(TextView view, String value) {
+        if (value != null) setIfChanged(view, value);
+        view.setVisibility(value != null ? View.VISIBLE : View.GONE);
     }
 
     private static void setIfChanged(TextView view, String value) {

@@ -17,7 +17,7 @@ public final class SustainedToneTest {
     private static int count;
 
     /** Microphone signal in [-1, 1]; called once per sample in order. */
-    private interface Source {
+    interface Source {
         double at(long n);
     }
 
@@ -95,7 +95,7 @@ public final class SustainedToneTest {
                 n += BLOCK;
                 if (peak < 1036) loudSince = n / (double) RATE; // -30 dBFS
                 else if (firstLoud < 0) firstLoud = n / (double) RATE;
-                int changed = monitor.process(out, BLOCK, controls.gainDb);
+                int changed = monitor.process(mic, out, BLOCK, controls.gainDb, 0);
                 if ((changed & SustainedToneMonitor.LONG_CHANGED) != 0
                         && monitor.longState() == SustainedToneMonitor.State.SUSTAINED) {
                     longStarts++;
@@ -114,32 +114,32 @@ public final class SustainedToneTest {
         }
     }
 
-    private static short pcm(double v) {
+    static short pcm(double v) {
         return (short) Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
     }
 
-    private static Source tone(double hz, double amplitude) {
+    static Source tone(double hz, double amplitude) {
         return n -> amplitude * Math.sin(2 * Math.PI * hz * n / RATE);
     }
 
-    private static Source gated(Source source, java.util.function.DoublePredicate on) {
+    static Source gated(Source source, java.util.function.DoublePredicate on) {
         return n -> {
             double v = source.at(n);
             return on.test(n / (double) RATE) ? v : 0;
         };
     }
 
-    private static Source plus(Source a, Source b) {
+    static Source plus(Source a, Source b) {
         return n -> a.at(n) + b.at(n);
     }
 
-    private static Source noise(double sigma, int seed) {
+    static Source noise(double sigma, int seed) {
         Random random = new Random(seed);
         return n -> sigma * random.nextGaussian();
     }
 
     /** Paul Kellet's pink filter. */
-    private static Source pink(double scale, int seed) {
+    static Source pink(double scale, int seed) {
         Random r = new Random(seed);
         double[] b = new double[3];
         return n -> {
@@ -164,7 +164,7 @@ public final class SustainedToneTest {
      * Connected speech: syllables of 120-350 ms with random vowels (three formants),
      * gliding pitch, a noise consonant between them and a pause every few syllables.
      */
-    private static Source speech(double pitch, double amplitude, int seed) {
+    static Source speech(double pitch, double amplitude, int seed) {
         double[][] vowels = {{730, 1090, 2440}, {270, 2290, 3010}, {300, 870, 2240}, {530, 1840, 2480}, {570, 840, 2410}};
         Random r = new Random(seed);
         double[] s = new double[6]; // phase, syllable length, position, f0 start, f0 end, pause
@@ -227,12 +227,12 @@ public final class SustainedToneTest {
         };
     }
 
-    private static boolean t3(double t) {
+    static boolean t3(double t) {
         double c = t % 4.0;
         return c < 3.0 && c % 1.0 < 0.5;
     }
 
-    private static boolean t4(double t) {
+    static boolean t4(double t) {
         double c = t % 5.8;
         return c < 0.8 && c % 0.2 < 0.1;
     }
@@ -317,7 +317,7 @@ public final class SustainedToneTest {
                 AudioProcessor.Controls c = block < 600 ? GAIN18 : GAIN12;
                 plain.processStereo(mic, BLOCK, c, a);
                 watched.processStereo(mic, BLOCK, c, b);
-                monitor.process(b, BLOCK, c.gainDb);
+                monitor.process(mic, b, BLOCK, c.gainDb, 0);
                 started |= monitor.state() == SustainedToneMonitor.State.SUSTAINED;
                 require(Arrays.equals(a, b), "output must be bit-identical with the monitor");
                 for (short v : b) require(Math.abs((int) v) <= 8192, "ceiling");
@@ -449,13 +449,15 @@ public final class SustainedToneTest {
         longGaps.run(gated(tone(3000, 0.1), t -> t % 1.5 < 1.0), 20, GAIN12);
         require(longGaps.longStarts == 0, "500 ms gaps restart it");
         // Settable: 1 s notice, 3 s long point.
-        SustainedToneMonitor custom = new SustainedToneMonitor(RATE, 1f, 3f, 0.3f, 10f, 0.65f, -30f, 0.05f);
+        SustainedToneMonitor custom = new SustainedToneMonitor(RATE, 1f, 3f, 0.3f, 10f, SustainedToneMonitor.LONG_PAUSE_SECONDS,
+                        SustainedToneMonitor.LONG_DROP_DB, 0.65f, -30f, 0.05f);
+        short[] mic = new short[BLOCK];
         short[] out = new short[2 * BLOCK];
         double notice = 0;
         double longPoint = 0;
         for (int b = 0; b < 1000; b++) {
-            for (int i = 0; i < BLOCK; i++) out[2 * i] = pcm(0.1 * Math.sin(0.3 * (b * BLOCK + i)));
-            int changed = custom.process(out, BLOCK, 0);
+            for (int i = 0; i < BLOCK; i++) mic[i] = out[2 * i] = pcm(0.1 * Math.sin(0.3 * (b * BLOCK + i)));
+            int changed = custom.process(mic, out, BLOCK, 0, 0);
             if ((changed & SustainedToneMonitor.NOTICE_CHANGED) != 0) notice = b * 0.005;
             if ((changed & SustainedToneMonitor.LONG_CHANGED) != 0) longPoint = b * 0.005;
         }
@@ -476,10 +478,8 @@ public final class SustainedToneTest {
     }
 
     /**
-     * Which alarms add up to 5 s when only a 10 dB drop lasting 0.3 s restarts the long
-     * timer. Single alarms and T4 pairs never do. Two offset T3 alarms can leave no pause
-     * longer than 0.5 s; a long room tail plus high gain (the compressor holds the tail
-     * up) then hides the drop. That case is pinned here as a KNOWN LIMIT for M2.
+     * Temporal alarms, alone or as an offset pair, never add up to 5 s, also with a long room
+     * tail and high gain. AutoLowerTest covers many more randomised combinations.
      */
     private static void testLongToneWithAlarms() {
         for (AudioProcessor.Controls c : new AudioProcessor.Controls[] {GAIN0, GAIN18}) {
@@ -493,8 +493,11 @@ public final class SustainedToneTest {
                 require(runAlarm(alarmPair(true, offset), 0, c).longStarts == 0, "two T3, no room, +" + offset);
             }
         }
-        require(runAlarm(alarmPair(true, 2), 1.2, GAIN18).longStarts > 0,
-                "known limit: two offset T3 alarms, RT60 1.2 s, +18 dB reach the 5 s point");
+        // Was a known limit while the pause was measured at the compressed output.
+        for (double offset = 0.25; offset < 4; offset += 0.25) {
+            require(runAlarm(alarmPair(true, offset), 1.2, GAIN18).longStarts == 0,
+                    "two T3 alarms, RT60 1.2 s, +18 dB, offset " + offset);
+        }
         count++;
     }
 
@@ -570,26 +573,27 @@ public final class SustainedToneTest {
     private static void testExceptionSwitchesOffOnlyTheMonitor() {
         Chain c = new Chain();
         c.run(tone(3000, 0.1), 4, GAIN12);
-        require(c.monitor.process(new short[10], BLOCK, 0) == SustainedToneMonitor.NOTICE_CHANGED, "a failure ends an active tone");
+        require(c.monitor.process(new short[BLOCK], new short[10], BLOCK, 0, 0) == SustainedToneMonitor.NOTICE_CHANGED, "a failure ends an active tone");
         require(c.monitor.state() == SustainedToneMonitor.State.ENDED, "ENDED after a failure");
         require(c.monitor.takeFailure() instanceof ArrayIndexOutOfBoundsException, "failure kept for the log");
         require(c.monitor.takeFailure() == null, "logged once");
         c.run(tone(3000, 0.1), 4, GAIN12);
         require(c.starts == 1, "stays off for the rest of the run");
         SustainedToneMonitor idle = new SustainedToneMonitor(RATE);
-        require(idle.process(null, BLOCK, 0) == 0 && idle.takeFailure() != null, "no event without a tone");
+        require(idle.process(null, null, BLOCK, 0, 0) == 0 && idle.takeFailure() != null, "no event without a tone");
         count++;
     }
 
     private static void testNoAllocationAndBoundedWork() {
         Source s = plus(gated(tone(3000, 0.1), t -> t % 5 < 4), noise(0.01, 20));
         int blocks = 4000;
+        short[][] mic = new short[blocks][BLOCK];
         short[][] out = new short[blocks][2 * BLOCK];
         for (int b = 0; b < blocks; b++) {
-            for (int i = 0; i < BLOCK; i++) out[b][2 * i] = out[b][2 * i + 1] = pcm(s.at((long) b * BLOCK + i));
+            for (int i = 0; i < BLOCK; i++) mic[b][i] = out[b][2 * i] = out[b][2 * i + 1] = pcm(s.at((long) b * BLOCK + i));
         }
         SustainedToneMonitor warm = new SustainedToneMonitor(RATE);
-        for (int b = 0; b < blocks; b++) warm.process(out[b], BLOCK, 0);
+        for (int b = 0; b < blocks; b++) warm.process(mic[b], out[b], BLOCK, 0, 0);
         SustainedToneMonitor monitor = new SustainedToneMonitor(RATE);
         com.sun.management.ThreadMXBean bean =
                 (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
@@ -600,7 +604,7 @@ public final class SustainedToneTest {
         int changes = 0;
         long cpu = System.nanoTime();
         before = bean.getCurrentThreadAllocatedBytes();
-        for (int b = 0; b < blocks; b++) if (monitor.process(out[b], BLOCK, 0) != 0) changes++;
+        for (int b = 0; b < blocks; b++) if (monitor.process(mic[b], out[b], BLOCK, 0, 0) != 0) changes++;
         long allocated = bean.getCurrentThreadAllocatedBytes() - before - overhead;
         double micros = (System.nanoTime() - cpu) / 1000.0 / blocks;
         require(changes >= 6, "the measured run includes starts and ends (" + changes + ")");
@@ -732,7 +736,8 @@ public final class SustainedToneTest {
             for (float factor : p < 0 ? new float[] {1f} : new float[] {0.75f, 1.25f}) {
                 float[] v = base.clone();
                 if (p >= 0) v[p] *= factor;
-                factory = () -> new SustainedToneMonitor(RATE, v[0], 2 * v[0], v[1], v[2], v[3],
+                factory = () -> new SustainedToneMonitor(RATE, v[0], 2 * v[0], v[1], v[2], SustainedToneMonitor.LONG_PAUSE_SECONDS,
+                        SustainedToneMonitor.LONG_DROP_DB, v[3],
                         (float) (20 * Math.log10(v[4])), v[5]);
                 StringBuilder missed = new StringBuilder();
                 StringBuilder falseStarts = new StringBuilder();

@@ -47,6 +47,15 @@ public final class HearingService extends Service {
     private boolean destroyed;
     private final Handler toneTimer = new Handler(Looper.getMainLooper());
     private final Runnable toneCheck = this::checkToneCard;
+    private final SustainedToneCard.Host toneHost = new SustainedToneCard.Host() {
+        @Override public void onCardChanged(boolean notificationChanged) {
+            onToneCardChanged(notificationChanged);
+        }
+
+        @Override public void restoreGain() {
+            if (toneCardAllowed()) engine.restoreGain();
+        }
+    };
 
     @Override public void onCreate() {
         super.onCreate();
@@ -111,7 +120,7 @@ public final class HearingService extends Service {
             @Override public void onStarted() {
                 if (currentGeneration == generation && engine != null && !stopping) {
                     starting = false;
-                    TONE_CARD.start(HearingService.this::onToneCardChanged);
+                    TONE_CARD.start(toneHost);
                     publish("正在收音並播放");
                 }
             }
@@ -120,6 +129,16 @@ public final class HearingService extends Service {
                 if (currentGeneration != generation || !toneCardAllowed()) return;
                 TONE_CARD.onTone(SystemClock.elapsedRealtime(), sounding, frequencyHz);
                 scheduleToneCheck();
+            }
+
+            @Override public void onAutoLowered(boolean alreadyZero, int frequencyHz) {
+                if (currentGeneration != generation || !toneCardAllowed()) return;
+                TONE_CARD.onAutoLowered(SystemClock.elapsedRealtime(), alreadyZero, gainSetting());
+            }
+
+            @Override public void onAutoLowerRestored(boolean canLowerAgain) {
+                if (currentGeneration != generation || !toneCardAllowed()) return;
+                TONE_CARD.onRestored(SystemClock.elapsedRealtime(), canLowerAgain, gainSetting());
             }
 
             @Override public void onStopped(String reason,
@@ -137,16 +156,16 @@ public final class HearingService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 1,
                 new Intent(this, HearingService.class).setAction(ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        boolean tone = TONE_CARD.current() != null;
+        String tone = SustainedToneCard.notificationText(TONE_CARD.current());
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("Clear Ear 正在使用麥克風")
-                .setContentText(tone ? SustainedToneCard.T11 : "點擊返回，或停止收音")
+                .setContentText(tone != null ? tone : "點擊返回，或停止收音")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .addAction(new Notification.Action.Builder(null, "停止", stop).build());
-        if (tone) builder.setStyle(new Notification.BigTextStyle().bigText(SustainedToneCard.T11));
+        if (tone != null) builder.setStyle(new Notification.BigTextStyle().bigText(tone));
         return builder.build();
     }
 
@@ -155,10 +174,15 @@ public final class HearingService extends Service {
         return engine != null && active && !starting && !stopping && !destroyed;
     }
 
+    /** "放大" as the audio thread sees it; lowering and restoring never change it. */
+    private static int gainSetting() {
+        return SustainedToneCard.gainInEffect(ControlLimits.GAIN_MAX, CONTROLS.get().gainDb);
+    }
+
     /** Called by TONE_CARD, also for the user's button presses in MainActivity. */
-    private void onToneCardChanged(boolean visibilityChanged) {
+    private void onToneCardChanged(boolean notificationChanged) {
         if (!toneCardAllowed()) return;
-        if (visibilityChanged) {
+        if (notificationChanged) {
             // Same id and channel as startForeground(): only the text changes.
             ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE))
                     .notify(NOTIFICATION_ID, notification());
