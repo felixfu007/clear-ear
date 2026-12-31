@@ -90,6 +90,18 @@ public final class SustainedToneCardTest {
         for (int g : new int[] {-20, -1, 0}) {
             require(SustainedToneCard.loweredGain(g) == g, "never raises " + g);
         }
+        // A stale screen: the result is never above the screen's value nor the live one.
+        for (int screen = 0; screen <= 18; screen++) {
+            for (int live = 0; live <= 18; live++) {
+                int base = SustainedToneCard.gainInEffect(screen, live);
+                int lowered = SustainedToneCard.loweredGain(base);
+                require(base == Math.min(screen, live) && lowered <= screen && lowered <= live,
+                        "screen " + screen + ", live " + live);
+            }
+        }
+        for (float bad : new float[] {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY}) {
+            require(SustainedToneCard.gainInEffect(12, bad) == 0, "not finite: " + bad);
+        }
         count++;
     }
 

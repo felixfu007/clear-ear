@@ -53,7 +53,7 @@ public final class MainActivity extends Activity {
     private int balance;
     /** Pre-migration gain shown by C-5; 0 once the first-upgrade note is dismissed. */
     private int migratedFromGain;
-    private SeekBar gainSlider;
+    private SeekBar lowSlider, midSlider, highSlider, gainSlider;
     private TextView gainLabel;
     private Switch conservativeSwitch;
     private TextView conservativeNote;
@@ -176,6 +176,12 @@ public final class MainActivity extends Activity {
         if ("gain".equals(key)) {
             gainSlider = slider;
             gainLabel = description;
+        } else if ("low".equals(key)) {
+            lowSlider = slider;
+        } else if ("mid".equals(key)) {
+            midSlider = slider;
+        } else if ("high".equals(key)) {
+            highSlider = slider;
         }
         slider.setMinimumHeight(dp(48));
         slider.setMax(max - min);
@@ -214,6 +220,47 @@ public final class MainActivity extends Activity {
     private void clearMigrationNote() {
         if (migratedFromGain > 0) {
             migratedFromGain = 0;
+            setConservativeNote(conservativeStateNote(), false);
+        }
+    }
+
+    /**
+     * Shows the stored values again whenever the screen returns, so an old field can never
+     * be published over a newer setting. Only reads: every field is set before its widget,
+     * and the listeners ignore programmatic changes to the same value.
+     */
+    private void syncStoredControls() {
+        low = ControlLimits.clampEq(readInt(ControlPreferences.KEY_LOW, ControlLimits.DEFAULT_LOW));
+        mid = ControlLimits.clampEq(readInt(ControlPreferences.KEY_MID, ControlLimits.DEFAULT_MID));
+        high = ControlLimits.clampEq(readInt(ControlPreferences.KEY_HIGH, ControlLimits.DEFAULT_HIGH));
+        balance = ControlLimits.clampBalance(readInt(PREF_BALANCE, ControlLimits.DEFAULT_BALANCE));
+        boolean storedConservative =
+                readBoolean(PREF_CONSERVATIVE, ControlLimits.DEFAULT_CONSERVATIVE);
+        int storedGain = ControlLimits.capGain(ControlLimits.clampGain(
+                readInt(ControlPreferences.KEY_GAIN, ControlLimits.DEFAULT_GAIN)), storedConservative);
+        boolean modeChanged = storedConservative != conservative;
+        boolean gainChanged = storedGain != gain;
+        conservative = storedConservative;
+        gain = storedGain;
+        noiseSuppressionTestEnabled = debugBuild && readBoolean(
+                ControlPreferences.KEY_NOISE_SUPPRESSION_TEST,
+                ControlLimits.DEFAULT_NOISE_SUPPRESSION_TEST);
+
+        lowSlider.setProgress(low - EQ_MIN);
+        midSlider.setProgress(mid - EQ_MIN);
+        highSlider.setProgress(high - EQ_MIN);
+        gainSlider.setMax(gainMax() - GAIN_MIN);
+        gainSlider.setProgress(gain - GAIN_MIN);
+        updateSliderLabel(gainLabel, gainSlider, "放大", gain); // the cap may differ too
+        balanceSlider.setProgress(balance + BALANCE_LIMIT);
+        conservativeSwitch.setChecked(conservative);
+        if (noiseSuppressionSwitch != null) {
+            noiseSuppressionSwitch.setChecked(noiseSuppressionTestEnabled);
+        }
+        if (gainChanged) clearMigrationNote();
+        if (modeChanged) {
+            migratedFromGain = 0;
+            hideConservativeConfirm();
             setConservativeNote(conservativeStateNote(), false);
         }
     }
@@ -545,6 +592,7 @@ public final class MainActivity extends Activity {
         noiseSuppressionSwitch.setTextSize(16);
         noiseSuppressionSwitch.setChecked(noiseSuppressionTestEnabled);
         noiseSuppressionSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (checked == noiseSuppressionTestEnabled) return;
             if (HearingService.starting || HearingService.active || HearingService.stopping) {
                 button.setChecked(noiseSuppressionTestEnabled);
                 refreshNoiseSuppressionStatus();
@@ -695,9 +743,13 @@ public final class MainActivity extends Activity {
      * never stores anything.
      */
     private boolean lowerGain() {
-        int old = gain;
+        int old = SustainedToneCard.gainInEffect(gain, HearingService.CONTROLS.get().gainDb);
         int lowered = SustainedToneCard.loweredGain(old);
-        if (lowered >= old) return false;
+        if (lowered >= old) {
+            syncStoredControls(); // the button was out of date
+            refreshToneCard();
+            return false;
+        }
         gain = lowered;
         clearMigrationNote();
         preferences.edit().putInt(ControlPreferences.KEY_GAIN, gain).apply();
@@ -835,6 +887,7 @@ public final class MainActivity extends Activity {
         // API 26–32 has no non-exported flag; the receiver only triggers local refresh.
         else registerReceiver(receiver, filter);
         registered = true;
+        syncStoredControls();
         refresh();
     }
 

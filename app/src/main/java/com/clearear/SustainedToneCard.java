@@ -117,6 +117,15 @@ final class SustainedToneCard {
 
     // ---- Rules and wording (verbatim from spec section 3; approved by the advisor) ----
 
+    /**
+     * Gain to lower from: the smaller of the screen's value and the one in effect, so a
+     * stale screen can never raise the sound. A non-finite live value counts as 0 dB.
+     */
+    static int gainInEffect(int screenDb, float liveDb) {
+        int live = Float.isInfinite(liveDb) ? 0 : (int) Math.floor(liveDb); // NaN -> 0
+        return Math.min(screenDb, live);
+    }
+
     /** Only ever lowers. */
     static int loweredGain(int gainDb) {
         return Math.min(gainDb, Math.max(ControlLimits.GAIN_MIN, gainDb - LOWER_DB));
