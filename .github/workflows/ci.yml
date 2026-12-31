@@ -71,6 +71,12 @@ jobs:
           javac -encoding UTF-8 -d build/test-classes-mic app/src/main/java/com/clearear/MicSilenceGuard.java app/src/main/java/com/clearear/AudioCleanup.java app/src/main/java/com/clearear/StopMessages.java app/src/main/java/com/clearear/NoiseSuppressorController.java tests/com/clearear/MicSilenceGuardTest.java
           java -cp build/test-classes-mic com.clearear.MicSilenceGuardTest
 
+      - name: 持續音提示測試（SustainedToneMonitor／SustainedToneNotice）
+        run: |
+          mkdir -p build/test-classes-tone
+          javac -encoding UTF-8 -d build/test-classes-tone app/src/main/java/com/clearear/SustainedToneMonitor.java app/src/main/java/com/clearear/SustainedToneNotice.java app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/SustainedToneTest.java
+          java -cp build/test-classes-tone com.clearear.SustainedToneTest
+
       # 放在所有測試之後：任何測試失敗就不提供安裝檔。
       # 測試版、非正式簽章；公開倉庫中任何登入 GitHub 的人都能下載
       # （使用者裁決 2026-12-28，見 docs/release/release-checklist.md 開頭）。
