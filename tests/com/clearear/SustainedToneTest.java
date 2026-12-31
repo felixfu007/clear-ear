@@ -449,7 +449,8 @@ public final class SustainedToneTest {
         longGaps.run(gated(tone(3000, 0.1), t -> t % 1.5 < 1.0), 20, GAIN12);
         require(longGaps.longStarts == 0, "500 ms gaps restart it");
         // Settable: 1 s notice, 3 s long point.
-        SustainedToneMonitor custom = new SustainedToneMonitor(RATE, 1f, 3f, 0.3f, 10f, 0.25f, 5f, 0.65f, -30f, 0.05f);
+        SustainedToneMonitor custom = new SustainedToneMonitor(RATE, 1f, 3f, 0.3f, 10f, SustainedToneMonitor.LONG_PAUSE_SECONDS,
+                        SustainedToneMonitor.LONG_DROP_DB, 0.65f, -30f, 0.05f);
         short[] mic = new short[BLOCK];
         short[] out = new short[2 * BLOCK];
         double notice = 0;
@@ -735,7 +736,8 @@ public final class SustainedToneTest {
             for (float factor : p < 0 ? new float[] {1f} : new float[] {0.75f, 1.25f}) {
                 float[] v = base.clone();
                 if (p >= 0) v[p] *= factor;
-                factory = () -> new SustainedToneMonitor(RATE, v[0], 2 * v[0], v[1], v[2], 0.25f, 5f, v[3],
+                factory = () -> new SustainedToneMonitor(RATE, v[0], 2 * v[0], v[1], v[2], SustainedToneMonitor.LONG_PAUSE_SECONDS,
+                        SustainedToneMonitor.LONG_DROP_DB, v[3],
                         (float) (20 * Math.log10(v[4])), v[5]);
                 StringBuilder missed = new StringBuilder();
                 StringBuilder falseStarts = new StringBuilder();

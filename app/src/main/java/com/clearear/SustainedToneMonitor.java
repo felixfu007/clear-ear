@@ -49,9 +49,9 @@ final class SustainedToneMonitor {
     /**
      * Long timer: a pause is a fall by this much at the microphone lasting LONG_PAUSE_SECONDS.
      * Two T3 alarms always leave a pause of about 0.5 s every 4 s. At RT60 2 s (30 dB/s)
-     * the tail is 5 dB down after 0.17 s, which leaves 0.33 s.
+     * the tail is 6 dB down after 0.2 s, which leaves 0.3 s.
      */
-    static final float LONG_DROP_DB = 5f;
+    static final float LONG_DROP_DB = 6f;
     static final float LONG_PAUSE_SECONDS = 0.25f;
     /**
      * Share of the band power in the peak. Above 0.5 nothing else can be as strong;
@@ -229,7 +229,7 @@ final class SustainedToneMonitor {
         if (longTone.anchorHz == 0 && !starts) return;
         // Same analysis of the microphone, for the level of the tone only.
         spectrum(micRing);
-        longTone.update(starts, follows, hz, starts ? levelNear(hz) : SILENCE_DB, gainDb);
+        longTone.update(starts, follows, hz, follows ? levelNear(hz) : SILENCE_DB, gainDb);
     }
 
     /** Follows one tone and counts how long it lasts. */

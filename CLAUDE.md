@@ -50,4 +50,6 @@ Clear Ear：Android 環境聲音放大實驗程式（Java、無第三方依賴�
   `java -cp build/test-classes-mic com.clearear.MicSilenceGuardTest`
   `javac -encoding UTF-8 -d build/test-classes-tone app/src/main/java/com/clearear/SustainedToneMonitor.java app/src/main/java/com/clearear/SustainedToneNotice.java app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/SustainedToneTest.java`
   `java -cp build/test-classes-tone com.clearear.SustainedToneTest`
+  `javac -encoding UTF-8 -d build/test-classes-lower app/src/main/java/com/clearear/AutoLower.java app/src/main/java/com/clearear/SustainedToneMonitor.java app/src/main/java/com/clearear/SustainedToneNotice.java app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/SustainedToneTest.java tests/com/clearear/AutoLowerScenarios.java tests/com/clearear/AutoLowerTest.java`
+  `java -cp build/test-classes-lower com.clearear.AutoLowerTest`
 - 藍牙、路由時序、實際音量無法在模擬器驗證——報告中明列「需實機驗證」。

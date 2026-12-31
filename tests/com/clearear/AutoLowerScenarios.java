@@ -4,7 +4,8 @@ import java.util.Random;
 
 /**
  * Randomised scenarios (fixed seeds) for backlog #22 M2, shared by AutoLowerTest and the
- * printed tables: {@code java com.clearear.AutoLowerScenarios alarms|howls|sweep cases}.
+ * printed tables: {@code java com.clearear.AutoLowerScenarios alarms|howls cases [firstSeed
+ * [families]]}, families being digits of {@link #alarm}.
  */
 final class AutoLowerScenarios {
     static final int RATE = 48000;
@@ -155,6 +156,7 @@ final class AutoLowerScenarios {
         double before;
         double after;
         double speechDb;
+        float gain;
         int peak;
     }
 
@@ -179,6 +181,7 @@ final class AutoLowerScenarios {
         SustainedToneTest.Source noise = SustainedToneTest.noise(0.0005, seed);
         Howl result = new Howl();
         result.speechDb = speechDb;
+        result.gain = gain;
         result.label = String.format("howl seed %d gain %.0f %.0f Hz Q %.0f delay %.0f ms excess %.1f speech %.0f dBFS",
                 seed, gain, hz, q, delayMs, excess, speechDb);
         AudioProcessor processor = new AudioProcessor(RATE);
@@ -269,12 +272,15 @@ final class AutoLowerScenarios {
     /** Reports: alarms / howls with the defaults and every parameter +-25 %. */
     public static void main(String[] args) {
         int cases = Integer.parseInt(args[1]);
+        int from = args.length > 2 ? Integer.parseInt(args[2]) : 0;
+        String families = args.length > 3 ? args[3] : "01234";
         float[][] settings = variants();
         String[] label = new String[1];
         if (args[0].equals("alarms")) {
             for (int family = 0; family < 5; family++) {
+                if (families.indexOf('0' + family) < 0) continue;
                 int[] hits = new int[settings.length];
-                for (int seed = 0; seed < cases; seed++) {
+                for (int seed = from; seed < from + cases; seed++) {
                     double[] first = alarm(family, seed, settings, label);
                     for (int m = 0; m < first.length; m++) if (first[m] >= 0) hits[m]++;
                     if (first[0] >= 0) System.out.printf("  %.1f s: %s%n", first[0], label[0]);
@@ -285,29 +291,46 @@ final class AutoLowerScenarios {
             }
             return;
         }
-        // Speech level groups: none, below -45, -45..-35, above -35 dBFS.
+        // Median howl level against the speech level at the microphone.
+        String[] groups = {"no speech", "howl >= 10 dB above speech", "0-10 dB above", "below speech"};
         int[] total = new int[4];
+        int zeroGain = 0, lowered = 0, lowLate = 0, barely = 0;
+        double maxTime = 0;
         int[][] missed = new int[4][settings.length];
         int[][] late = new int[4][settings.length];
-        for (int seed = 0; seed < cases; seed++) {
+        for (int seed = from; seed < from + cases; seed++) {
             Howl h = howl(seed, false, settings);
-            int group = h.speechDb < -100 ? 0 : h.speechDb < -45 ? 1 : h.speechDb < -35 ? 2 : 3;
+            double above = h.before - h.speechDb;
+            int group = h.speechDb < -100 ? 0 : above >= 10 ? 1 : above >= 0 ? 2 : 3;
             total[group]++;
             for (int m = 0; m < settings.length; m++) {
                 if (h.first[m] < 0) missed[group][m]++;
                 else if (h.first[m] - h.onset > 5.5) late[group][m]++;
             }
-            if (h.first[0] < 0 || h.first[0] - h.onset > 5.5) {
+            if (group < 2) {
+                Howl low = howl(seed, true, new float[][] {DEFAULTS});
+                if (low.gain == 0) zeroGain++;
+                else if (low.loweredAt >= 0) {
+                    lowered++;
+                    if (low.loweredAt - h.onset > 6.5) lowLate++;
+                    if (low.before - low.after < 6) barely++;
+                }
+                maxTime = Math.max(maxTime, h.first[0] - h.onset);
+            }
+            if (group > 0 && group < 3 && h.first[0] < 0 || h.first[0] - h.onset > 5.5) {
                 System.out.printf("  %s: onset %.1f, level %.0f dBFS, 5 s point %.2f%n", h.label, h.onset, h.before, h.first[0]);
             }
         }
         for (int group = 0; group < 4; group++) {
-            System.out.println("howls, speech group " + group + ", " + total[group] + " cases (missed/later than 5.5 s):");
+            System.out.println("howls, " + groups[group] + ", " + total[group] + " cases (missed/later than 5.5 s):");
             StringBuilder line = new StringBuilder(" ");
             for (int m = 0; m < settings.length; m++) {
                 line.append(' ').append(name(m)).append('=').append(missed[group][m]).append('/').append(late[group][m]).append(';');
             }
             System.out.println(line);
         }
+        System.out.printf("howls without or >= 10 dB above speech: %d lowered (%d at 0 dB later than 6.5 s after onset, "
+                + "%d fell by less than 6 dB at the microphone), %d had 0 dB gain; latest 5 s point %.1f s after onset%n",
+                lowered, lowLate, barely, zeroGain, maxTime);
     }
 }
