@@ -76,6 +76,8 @@ final class AudioProcessor {
      * smoothed dB value every this many samples (0.67 ms at 48 kHz).
      */
     static final int EQ_UPDATE_INTERVAL = 32;
+    /** Backlog #22 M2: length of the automatic ramp to 0 dB and back (linear in dB). */
+    static final float AUTO_LOWER_SECONDS = 1f;
     /** Linear gains closer than this to their target snap to it (about -120 dB). */
     private static final float GAIN_SNAP = 1e-6f;
     /** EQ dB values closer than this to their target snap to it. */
@@ -328,6 +330,12 @@ final class AudioProcessor {
     private float rightTarget = 1f;
     private float leftGain = 1f;
     private float rightGain = 1f;
+    /** Automatic lowering: 0 = off, autoLowerLength = makeup gain fully at 0 dB. */
+    private final int autoLowerLength;
+    private int autoLowerPosition;
+    private boolean autoLowered;
+    /** Compressor envelope of the lowered signal; used only while autoLowerPosition > 0. */
+    private float loweredEnvelope;
     private boolean eqMoving;
     private int eqCountdown;
     /** Samples already faded since the last (re)start; >= fadeLength means fade done. */
@@ -485,6 +493,7 @@ final class AudioProcessor {
         eqRiseStep = onePoleStep(EQ_UPDATE_INTERVAL, SMOOTH_RISE_SECONDS, sampleRate);
         eqFallStep = onePoleStep(EQ_UPDATE_INTERVAL, SMOOTH_FALL_SECONDS, sampleRate);
         fadeLength = Math.max(1, Math.round(FADE_IN_SECONDS * sampleRate));
+        autoLowerLength = Math.max(1, Math.round(AUTO_LOWER_SECONDS * sampleRate));
         fadePosition = 0; // a new processor always starts silent and fades in
         detector = new FeedbackDetector(sampleRate);
         rampSamples = Math.max(1, Math.round(DUCK_RAMP_SECONDS * sampleRate));
@@ -533,6 +542,26 @@ final class AudioProcessor {
      */
     void startFadeIn() {
         fadePosition = 0;
+    }
+
+    /**
+     * Audio thread, backlog #22 M2: true ramps the applied makeup gain from the user's
+     * value to 0 dB, false ramps it back to the user's current (clamped) value, each in
+     * AUTO_LOWER_SECONDS from the far end. The user's value itself is not changed.
+     */
+    void setAutoLowered(boolean lowered) {
+        autoLowered = lowered;
+    }
+
+    /** Clamped makeup gain of the current snapshot in dB, without automatic lowering. */
+    float userGainDb() {
+        return gainTargetDb;
+    }
+
+    /** How far the applied makeup gain is currently lowered automatically, in dB (>= 0). */
+    float autoLoweredDb() {
+        return autoLowerPosition == 0 ? 0f
+                : (float) (20 * Math.log10(gain) * autoLowerPosition / autoLowerLength);
     }
 
     /**
@@ -643,7 +672,8 @@ final class AudioProcessor {
         // here takes effect on this very sample (duck, gain cap).
         if (feedbackProtection && detector.push(highPassed)) onAnalysis();
         gain = approach(gain, gainTarget, riseStep, fallStep, GAIN_SNAP);
-        value = high.process(mid.process(low.process(highPassed))) * gain;
+        float equalized = high.process(mid.process(low.process(highPassed)));
+        value = equalized * gain;
         float magnitude = Math.abs(value);
         float coefficient = magnitude > envelope ? attack : release;
         envelope = coefficient * envelope + (1 - coefficient) * magnitude;
@@ -651,6 +681,7 @@ final class AudioProcessor {
         if (envelope > COMPRESSOR_THRESHOLD) {
             value *= (float) Math.pow(envelope / COMPRESSOR_THRESHOLD, -0.75);
         }
+        if (autoLowered || autoLowerPosition > 0) value = autoLower(equalized, value);
         // Feedback duck: after the compressor (so the compressor cannot undo it), before
         // the channel gains and the final clip. Always in [0, 1]: only ever quieter.
         if (duckDown) {
@@ -676,6 +707,32 @@ final class AudioProcessor {
             mutedThisFrame++;
         }
         return value * duck * muteRamp[mutePos];
+    }
+
+    /**
+     * One ramp step, then the same sample with the lowered gain and its own compressor
+     * envelope. {@code full} is the sample without lowering. The quieter of the two is
+     * returned, so the result is never louder than without lowering, not even while the
+     * lowered envelope still lags behind the ramp back up. {@link #envelope} keeps
+     * following the full signal, so after a restore the output is again exactly the one
+     * without lowering.
+     */
+    private float autoLower(float equalized, float full) {
+        if (autoLowerPosition == 0) loweredEnvelope = envelope;
+        if (autoLowered) {
+            if (autoLowerPosition < autoLowerLength) autoLowerPosition++;
+        } else if (--autoLowerPosition == 0) {
+            return full;
+        }
+        float value = autoLowerPosition == autoLowerLength ? equalized
+                : equalized * (float) Math.pow(gain, 1 - autoLowerPosition / (double) autoLowerLength);
+        float magnitude = Math.abs(value);
+        float coefficient = magnitude > loweredEnvelope ? attack : release;
+        loweredEnvelope = coefficient * loweredEnvelope + (1 - coefficient) * magnitude;
+        if (loweredEnvelope > COMPRESSOR_THRESHOLD) {
+            value *= (float) Math.pow(loweredEnvelope / COMPRESSOR_THRESHOLD, -0.75);
+        }
+        return Math.abs(value) < Math.abs(full) ? value : full;
     }
 
     private static final float COMPRESSOR_THRESHOLD = 0.1259f;
