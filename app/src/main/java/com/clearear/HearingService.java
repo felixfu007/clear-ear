@@ -11,7 +11,11 @@ import android.content.pm.ApplicationInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.view.accessibility.AccessibilityManager;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class HearingService extends Service {
@@ -25,6 +29,13 @@ public final class HearingService extends Service {
     static volatile String status = "尚未啟動";
     static volatile String noiseSuppressionStatus = "";
 
+    /**
+     * Backlog #22: the only source of the "sustained sound" card. Main thread only. It
+     * holds a reference to a running service instance only between onStarted and the
+     * beginning of the stop ({@link #clearToneCard}).
+     */
+    static final SustainedToneCard TONE_CARD = new SustainedToneCard();
+
     private static final String CHANNEL = "hearing";
     private static final int NOTIFICATION_ID = 1;
     private AudioManager manager;
@@ -34,6 +45,8 @@ public final class HearingService extends Service {
     private boolean debugBuild;
     private String stopMessage;
     private boolean destroyed;
+    private final Handler toneTimer = new Handler(Looper.getMainLooper());
+    private final Runnable toneCheck = this::checkToneCard;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -98,8 +111,15 @@ public final class HearingService extends Service {
             @Override public void onStarted() {
                 if (currentGeneration == generation && engine != null && !stopping) {
                     starting = false;
+                    TONE_CARD.start(HearingService.this::onToneCardChanged);
                     publish("正在收音並播放");
                 }
+            }
+
+            @Override public void onSustainedTone(boolean sounding, int frequencyHz) {
+                if (currentGeneration != generation || !toneCardAllowed()) return;
+                TONE_CARD.onTone(SystemClock.elapsedRealtime(), sounding, frequencyHz);
+                scheduleToneCheck();
             }
 
             @Override public void onStopped(String reason,
@@ -117,18 +137,66 @@ public final class HearingService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 1,
                 new Intent(this, HearingService.class).setAction(ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        return new Notification.Builder(this, CHANNEL)
+        boolean tone = TONE_CARD.current() != null;
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("Clear Ear 正在使用麥克風")
-                .setContentText("點擊返回，或停止收音")
+                .setContentText(tone ? SustainedToneCard.T11 : "點擊返回，或停止收音")
                 .setContentIntent(open)
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(null, "停止", stop).build())
-                .build();
+                .setOnlyAlertOnce(true)
+                .addAction(new Notification.Action.Builder(null, "停止", stop).build());
+        if (tone) builder.setStyle(new Notification.BigTextStyle().bigText(SustainedToneCard.T11));
+        return builder.build();
+    }
+
+    /** False from the moment a stop begins: no card and, above all, no notify(). */
+    private boolean toneCardAllowed() {
+        return engine != null && active && !starting && !stopping && !destroyed;
+    }
+
+    /** Called by TONE_CARD, also for the user's button presses in MainActivity. */
+    private void onToneCardChanged(boolean visibilityChanged) {
+        if (!toneCardAllowed()) return;
+        if (visibilityChanged) {
+            // Same id and channel as startForeground(): only the text changes.
+            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE))
+                    .notify(NOTIFICATION_ID, notification());
+        }
+        scheduleToneCheck();
+        sendState();
+    }
+
+    private void checkToneCard() {
+        if (!toneCardAllowed()) return;
+        TONE_CARD.poll(SystemClock.elapsedRealtime(), touchExploration());
+        scheduleToneCheck();
+    }
+
+    private void scheduleToneCheck() {
+        toneTimer.removeCallbacks(toneCheck);
+        long delay = TONE_CARD.nextCheckMs(SystemClock.elapsedRealtime(), touchExploration());
+        if (delay != SustainedToneNotice.NO_CHECK) toneTimer.postDelayed(toneCheck, delay);
+    }
+
+    private boolean touchExploration() {
+        AccessibilityManager accessibility =
+                (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
+        return accessibility != null && accessibility.isTouchExplorationEnabled();
+    }
+
+    /** First step of every stop. Never calls notify(); stopForeground removes the notification. */
+    private void clearToneCard() {
+        toneTimer.removeCallbacks(toneCheck);
+        TONE_CARD.stop();
     }
 
     private void publish(String message) {
         status = message;
+        sendState();
+    }
+
+    private void sendState() {
         sendBroadcast(new Intent(ACTION_STATE).setPackage(getPackageName()));
     }
 
@@ -144,6 +212,7 @@ public final class HearingService extends Service {
             starting = false;
             stopping = true;
             stopMessage = message;
+            clearToneCard();
             publish("正在停止…");
             engine.stop(null);
             return;
@@ -163,6 +232,7 @@ public final class HearingService extends Service {
 
     private void completeFinish(String message) {
         ++generation;
+        clearToneCard();
         engine = null;
         if (focus != null) {
             manager.abandonAudioFocusRequest(focus);
