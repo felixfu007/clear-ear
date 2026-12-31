@@ -97,9 +97,13 @@ public final class FeedbackScan {
         static final double EXPOSE = Math.pow(10, -30 / 20.0);
 
         Loop(AudioProcessor.Controls controls, int delay, double excessDb, double q) {
+            this(controls, delay, excessDb, q, 3000);
+        }
+
+        Loop(AudioProcessor.Controls controls, int delay, double excessDb, double q, double centreHz) {
             this.controls = controls;
             ring = new float[delay];
-            double w = 2 * Math.PI * 3000 / RATE;
+            double w = 2 * Math.PI * centreHz / RATE;
             double alpha = Math.sin(w) / (2 * q);
             double a0 = 1 + alpha;
             b0 = alpha / a0;
@@ -987,6 +991,7 @@ public final class FeedbackScan {
             case "old": old(); break;
             case "masked": masked(90); break;
             case "duty": duty(); break;
+            case "holdout": Holdout.run(); break;
             case "alarmhowl": alarmHowl(); break;
             case "alarm2howl": alarm2Howl(); break;
             case "alarm": alarm(args.length > 1 ? Double.parseDouble(args[1]) : 120); break;
