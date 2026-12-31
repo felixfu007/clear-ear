@@ -250,6 +250,13 @@ final class AudioEngine {
             // is the only synchronous query; from here on the callback clears running, which
             // the loop below checks after each read and, under trackLock, before each write.
             MicSilenceGuard.State micState = micSilenceGuard.checkNow();
+            if (micState == MicSilenceGuard.State.SILENCED) {
+                // The callback thread may have claimed the report but not yet taken
+                // trackLock, leaving running true. Stop here too (idempotent: the first
+                // stop reason wins) so the run never continues and the reason is kept.
+                stopForSilencedMic();
+                return;
+            }
             if (!running) return;
             if (micState == MicSilenceGuard.State.UNKNOWN) {
                 android.util.Log.i(TAG, "Microphone silencing state unknown at start; continuing");

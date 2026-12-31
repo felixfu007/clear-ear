@@ -40,12 +40,13 @@ public final class MicSilenceGuardTest {
         testRecoveryNeverRevives();
         testUnknownAndActiveDoNotStop();
         testAlreadySilencedAtStart();
+        testCheckWhileCallbackStopIsPending();
         testReportsWhileClosingAreIgnored();
         testUnsupportedPlatformDoesNothing();
         testRegisterFailureFailsClosed();
         testUnregisterFailureIsRecorded();
         testFinalStatusWording();
-        if (count != 9) throw new AssertionError("expected 9 test methods to run, ran " + count);
+        if (count != 10) throw new AssertionError("expected 10 test methods to run, ran " + count);
         System.out.println("MicSilenceGuard tests passed");
     }
 
@@ -99,6 +100,32 @@ public final class MicSilenceGuardTest {
         require(stops == 1, "a microphone silenced before registration must stop at the check");
         source.observer.onState(MicSilenceGuard.State.SILENCED);
         require(stops == 1, "check and callback together must stop only once");
+        count++;
+    }
+
+    /**
+     * The callback has claimed the report but its stop has not taken effect yet when the
+     * warm-up check runs. The check must still say SILENCED: that return value is what
+     * lets AudioEngine stop by itself instead of going on to onStarted.
+     */
+    private static void testCheckWhileCallbackStopIsPending() {
+        FakeSource source = new FakeSource();
+        source.state = MicSilenceGuard.State.SILENCED;
+        MicSilenceGuard[] guard = new MicSilenceGuard[1];
+        MicSilenceGuard.State[] seen = new MicSilenceGuard.State[1];
+        int[] entered = {0};
+        boolean[] stopped = {false};
+        guard[0] = new MicSilenceGuard(source, () -> {
+            entered[0]++;
+            seen[0] = guard[0].checkNow();
+            require(!stopped[0], "the check must run before the pending stop takes effect");
+            stopped[0] = true;
+        });
+        guard[0].start();
+        source.observer.onState(MicSilenceGuard.State.SILENCED);
+        require(seen[0] == MicSilenceGuard.State.SILENCED,
+                "check must report SILENCED even though the callback already claimed the report");
+        require(entered[0] == 1, "the check must not run the callback's stop a second time");
         count++;
     }
 

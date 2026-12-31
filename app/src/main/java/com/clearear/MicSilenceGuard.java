@@ -64,6 +64,8 @@ final class MicSilenceGuard {
     /**
      * Synchronous check for a microphone that was already silenced when the callback was
      * registered. May be a binder call: warm-up only, never in the per-buffer loop.
+     * On SILENCED the caller must itself make sure the run is stopped: another thread may
+     * have claimed the report and not finished {@code onSilenced} yet.
      */
     State checkNow() {
         if (source == null) return State.UNKNOWN;
