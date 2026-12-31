@@ -1,5 +1,5 @@
 WIP (backlog #13, round 3) - NOT product code, NOT accepted. Diff against AudioProcessor.java at 1cb534d; supersedes pulse-probe-r2-wip.patch.
-Stage 1: GX=1 is the default; an undecided first match is carried ONCE to the next probe of the same tone (CY=1) because -6 dB quenches weak howls before the second pulse.
+FROZEN CANDIDATE. Run with mem=10 and no -D switches. Changes since r2: GX=1 default (a confirmed howl's probe is not counted in the budget); an undecided first match is carried ONCE, for at most 10 s, to the next probe of the same tone (CY=1, CYS=10) and only if the tone fell >= 10 dB under the -6 dB (QD=10).
 --- a/AudioProcessor.java
 +++ b/AudioProcessor.java
 @@ -258,6 +258,181 @@
