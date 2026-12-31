@@ -27,6 +27,17 @@ final class AudioEngine {
          * NoiseSuppressor itself failed; release failures never set it.
          */
         void onStopped(String reason, NoiseSuppressorController.Failure noiseSuppressorFailure);
+
+        /**
+         * Main thread, backlog #22 (notice only, the sound is never changed): one
+         * narrow-band tone has been sounding in the output for
+         * {@link SustainedToneMonitor#HOLD_SECONDS} ({@code sounding} true), or that tone
+         * has ended (false). It may be feedback or an external sound such as an alarm.
+         * Raw events: apply {@link SustainedToneNotice} before showing anything. Never
+         * called once a stop is under way, so onStopped must clear any notice itself.
+         */
+        default void onSustainedTone(boolean sounding, int frequencyHz) {
+        }
     }
 
     private static final String TAG = "ClearEarAudio";
@@ -209,6 +220,8 @@ final class AudioEngine {
                     + " requestedFrames=" + trackFrames
                     + " floorFrames=" + tuner.floorFrames()
                     + " stepFrames=" + tuner.stepFrames());
+            // Backlog #22: built before recording starts, so its tables cost no input backlog.
+            SustainedToneMonitor toneMonitor = new SustainedToneMonitor(RATE);
             // Stereo silence: whole frames only (even length), never microphone audio.
             short[] silence = new short[trackFrames * OUT_CHANNELS];
             synchronized (trackLock) {
@@ -287,7 +300,8 @@ final class AudioEngine {
                     Thread.sleep(2);
                     continue;
                 }
-                processor.processStereo(samples, count, controls.get(), stereo);
+                AudioProcessor.Controls snapshot = controls.get();
+                processor.processStereo(samples, count, snapshot, stereo);
                 int total = count * OUT_CHANNELS;
                 int offset = 0;
                 while (running && offset < total) {
@@ -304,6 +318,17 @@ final class AudioEngine {
                     }
                     offset += written;
                     if (written == 0) Thread.sleep(2);
+                }
+                // Backlog #22: read-only look at what was just written, outside trackLock.
+                // Only the 2.5 s notice is used; the 5 s LONG_CHANGED report is reserved for M2.
+                if (running && (toneMonitor.process(stereo, count, snapshot.gainDb)
+                        & SustainedToneMonitor.NOTICE_CHANGED) != 0) {
+                    postSustainedTone(toneMonitor.state() == SustainedToneMonitor.State.SUSTAINED,
+                            toneMonitor.frequencyHz());
+                }
+                RuntimeException monitorFailure = toneMonitor.takeFailure();
+                if (monitorFailure != null) { // at most once per run
+                    android.util.Log.w(TAG, "Sustained tone monitor switched off", monitorFailure);
                 }
                 // Safety net for a too-aggressive warm-up result: grow (never shrink) the
                 // buffer one step after persistent underruns, capped at the initial size.
@@ -508,6 +533,13 @@ final class AudioEngine {
                 target.release();
             }
         };
+    }
+
+    /** Audio thread; only on a state change (at most one start per 2.5 s). Drops late events. */
+    private void postSustainedTone(boolean sounding, int frequencyHz) {
+        main.post(() -> {
+            if (running) listener.onSustainedTone(sounding, frequencyHz);
+        });
     }
 
     private void postStopped(String runFailure, AudioCleanup.Failures cleanup,

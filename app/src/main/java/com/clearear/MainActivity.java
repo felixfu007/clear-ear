@@ -12,10 +12,14 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -49,7 +53,7 @@ public final class MainActivity extends Activity {
     private int balance;
     /** Pre-migration gain shown by C-5; 0 once the first-upgrade note is dismissed. */
     private int migratedFromGain;
-    private SeekBar gainSlider;
+    private SeekBar lowSlider, midSlider, highSlider, gainSlider;
     private TextView gainLabel;
     private Switch conservativeSwitch;
     private TextView conservativeNote;
@@ -60,6 +64,16 @@ public final class MainActivity extends Activity {
     private boolean debugBuild;
     private boolean registered;
     private String localStatusOverride;
+    private ScrollView scroll;
+    /** First view below the card; its position shows how far the card moved the content. */
+    private View belowToneCard;
+    private LinearLayout toneCard;
+    private TextView toneFirst, toneSecond, toneLast;
+    private Button toneLower, toneDismiss;
+    /** What the card shows now; null while hidden. */
+    private SustainedToneCard.View toneShown;
+    private long toneChangedAt;
+    private boolean touching;
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
@@ -83,7 +97,7 @@ public final class MainActivity extends Activity {
                 ControlLimits.DEFAULT_NOISE_SUPPRESSION_TEST);
         updateControls();
 
-        ScrollView scroll = new ScrollView(this);
+        scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -103,6 +117,8 @@ public final class MainActivity extends Activity {
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         content.addView(status);
         if (debugBuild) addNoiseSuppressionTestControl(content);
+        TextView beforeStart = text(SustainedToneCard.T1, 16, Color.rgb(35, 65, 57));
+        content.addView(beforeStart, fullWidth(12));
         toggle = new Button(this);
         toggle.setAllCaps(false);
         toggle.setSingleLine(false);
@@ -130,7 +146,9 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(-1, -2);
         buttonParams.setMargins(0, dp(12), 0, dp(20));
         content.addView(toggle, buttonParams);
-        content.addView(text("音訊調整", 20, Color.rgb(19, 51, 45)));
+        addToneCard(content);
+        belowToneCard = text("音訊調整", 20, Color.rgb(19, 51, 45));
+        content.addView(belowToneCard);
         addSlider(content, "低音", "low", EQ_MIN, EQ_MAX, low);
         addSlider(content, "中音", "mid", EQ_MIN, EQ_MAX, mid);
         addSlider(content, "高音", "high", EQ_MIN, EQ_MAX, high);
@@ -158,6 +176,12 @@ public final class MainActivity extends Activity {
         if ("gain".equals(key)) {
             gainSlider = slider;
             gainLabel = description;
+        } else if ("low".equals(key)) {
+            lowSlider = slider;
+        } else if ("mid".equals(key)) {
+            midSlider = slider;
+        } else if ("high".equals(key)) {
+            highSlider = slider;
         }
         slider.setMinimumHeight(dp(48));
         slider.setMax(max - min);
@@ -174,23 +198,71 @@ public final class MainActivity extends Activity {
                     case "high": high = db; break;
                     case "gain":
                         gain = db;
-                        // Spec §3.5: the first-upgrade note (C-5) stays until the user
-                        // drags "放大"; restore the plain note without announcing it.
-                        if (migratedFromGain > 0) {
-                            migratedFromGain = 0;
-                            setConservativeNote(conservativeStateNote(), false);
-                        }
+                        clearMigrationNote();
                         break;
                     default: throw new IllegalArgumentException("Unknown control: " + key);
                 }
                 preferences.edit().putInt(key, db).apply();
                 updateControls();
+                if ("gain".equals(key)) onGainChanged();
             }
             @Override public void onStartTrackingTouch(SeekBar bar) {}
             @Override public void onStopTrackingTouch(SeekBar bar) {}
         });
         parent.addView(slider, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
+    }
+
+    /**
+     * Spec §3.5: the first-upgrade note (C-5) stays until the user changes "放大";
+     * restore the plain note without announcing it.
+     */
+    private void clearMigrationNote() {
+        if (migratedFromGain > 0) {
+            migratedFromGain = 0;
+            setConservativeNote(conservativeStateNote(), false);
+        }
+    }
+
+    /**
+     * Shows the stored values again whenever the screen returns, so an old field can never
+     * be published over a newer setting. Only reads: every field is set before its widget,
+     * and the listeners ignore programmatic changes to the same value.
+     */
+    private void syncStoredControls() {
+        low = ControlLimits.clampEq(readInt(ControlPreferences.KEY_LOW, ControlLimits.DEFAULT_LOW));
+        mid = ControlLimits.clampEq(readInt(ControlPreferences.KEY_MID, ControlLimits.DEFAULT_MID));
+        high = ControlLimits.clampEq(readInt(ControlPreferences.KEY_HIGH, ControlLimits.DEFAULT_HIGH));
+        balance = ControlLimits.clampBalance(readInt(PREF_BALANCE, ControlLimits.DEFAULT_BALANCE));
+        boolean storedConservative =
+                readBoolean(PREF_CONSERVATIVE, ControlLimits.DEFAULT_CONSERVATIVE);
+        int storedGain = ControlLimits.capGain(ControlLimits.clampGain(
+                readInt(ControlPreferences.KEY_GAIN, ControlLimits.DEFAULT_GAIN)), storedConservative);
+        boolean modeChanged = storedConservative != conservative;
+        boolean gainChanged = storedGain != gain;
+        conservative = storedConservative;
+        gain = storedGain;
+        noiseSuppressionTestEnabled = debugBuild && readBoolean(
+                ControlPreferences.KEY_NOISE_SUPPRESSION_TEST,
+                ControlLimits.DEFAULT_NOISE_SUPPRESSION_TEST);
+
+        lowSlider.setProgress(low - EQ_MIN);
+        midSlider.setProgress(mid - EQ_MIN);
+        highSlider.setProgress(high - EQ_MIN);
+        gainSlider.setMax(gainMax() - GAIN_MIN);
+        gainSlider.setProgress(gain - GAIN_MIN);
+        updateSliderLabel(gainLabel, gainSlider, "放大", gain); // the cap may differ too
+        balanceSlider.setProgress(balance + BALANCE_LIMIT);
+        conservativeSwitch.setChecked(conservative);
+        if (noiseSuppressionSwitch != null) {
+            noiseSuppressionSwitch.setChecked(noiseSuppressionTestEnabled);
+        }
+        if (gainChanged) clearMigrationNote();
+        if (modeChanged) {
+            migratedFromGain = 0;
+            hideConservativeConfirm();
+            setConservativeNote(conservativeStateNote(), false);
+        }
     }
 
     private void updateControls() {
@@ -354,6 +426,7 @@ public final class MainActivity extends Activity {
         setConservativeNote(old > GAIN_CONSERVATIVE_MAX
                 ? "已將「放大」從 +" + old + " dB 調降為 +12 dB。"
                 : conservativeStateNote(), true);
+        if (gain != old) onGainChanged();
     }
 
     /** On -> off, reachable only from the N4 "關閉保守模式" button. Gain is unchanged. */
@@ -519,6 +592,7 @@ public final class MainActivity extends Activity {
         noiseSuppressionSwitch.setTextSize(16);
         noiseSuppressionSwitch.setChecked(noiseSuppressionTestEnabled);
         noiseSuppressionSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (checked == noiseSuppressionTestEnabled) return;
             if (HearingService.starting || HearingService.active || HearingService.stopping) {
                 button.setChecked(noiseSuppressionTestEnabled);
                 refreshNoiseSuppressionStatus();
@@ -580,6 +654,187 @@ public final class MainActivity extends Activity {
         return ControlPreferences.readBoolean(preferences, key, fallback);
     }
 
+    /** howl-notice-spec §2, §8: hidden until HearingService.TONE_CARD has something to show. */
+    private void addToneCard(LinearLayout parent) {
+        toneCard = new LinearLayout(this);
+        toneCard.setOrientation(LinearLayout.VERTICAL);
+        toneCard.setPadding(dp(16), dp(16), dp(16), dp(16));
+        GradientDrawable frame = new GradientDrawable();
+        frame.setColor(Color.rgb(245, 248, 247));
+        frame.setStroke(dp(2), Color.rgb(35, 65, 57));
+        frame.setCornerRadius(dp(8));
+        toneCard.setBackground(frame);
+        toneCard.setVisibility(View.GONE);
+
+        TextView heading = text(SustainedToneCard.T2, 18, Color.rgb(19, 51, 45));
+        heading.setTypeface(null, android.graphics.Typeface.BOLD);
+        toneCard.addView(heading);
+        toneFirst = addToneText();
+        toneSecond = addToneText();
+        toneLast = addToneText();
+        toneLast.setText(SustainedToneCard.T10);
+
+        Button stop = confirmButton(SustainedToneCard.T5);
+        stop.setMinHeight(dp(56));
+        stop.setOnClickListener(v -> {
+            if (!toneTapSettled() || !HearingService.active || HearingService.stopping) return;
+            boolean spoken = v.isAccessibilityFocused(), focused = v.isFocused();
+            // Only ever stops: unlike the main button it can never start a run.
+            startService(new Intent(this, HearingService.class).setAction(HearingService.ACTION_STOP));
+            moveFocus(toggle, spoken, focused);
+        });
+        toneCard.addView(stop, fullWidth(12));
+
+        toneLower = confirmButton("");
+        toneLower.setOnClickListener(v -> {
+            if (!toneTapAllowed() || toneShown.kind != SustainedToneCard.Kind.TONE) return;
+            boolean spoken = v.isAccessibilityFocused(), focused = v.isFocused();
+            if (!lowerGain()) return;
+            moveFocus(toneFirst, spoken, false);
+            if (focused) toneDismiss.requestFocus();
+        });
+        toneCard.addView(toneLower, fullWidth(8));
+
+        toneDismiss = confirmButton(SustainedToneCard.T7);
+        toneDismiss.setContentDescription(SustainedToneCard.T7A);
+        toneDismiss.setOnClickListener(v -> {
+            if (!toneTapAllowed()) return;
+            boolean spoken = v.isAccessibilityFocused(), focused = v.isFocused();
+            HearingService.TONE_CARD.dismiss();
+            refreshToneCard();
+            moveFocus(toggle, spoken, focused);
+        });
+        toneCard.addView(toneDismiss, fullWidth(8));
+
+        LinearLayout.LayoutParams params = fullWidth(0);
+        params.bottomMargin = dp(20);
+        parent.addView(toneCard, params);
+    }
+
+    /** Never a live region: TalkBack speech would cover the surroundings (spec §8.1). */
+    private TextView addToneText() {
+        TextView view = text("", 16, Color.rgb(35, 65, 57));
+        view.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_NONE);
+        toneCard.addView(view, fullWidth(8));
+        return view;
+    }
+
+    private LinearLayout.LayoutParams fullWidth(int topMarginDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(topMarginDp);
+        return params;
+    }
+
+    /** Not for "停止收音": also ignores taps on a card the service has already replaced. */
+    private boolean toneTapAllowed() {
+        return toneTapSettled() && toneShown != null
+                && toneShown == HearingService.TONE_CARD.current();
+    }
+
+    /** Ignores taps right after the card appeared or its buttons moved (spec §8.2). */
+    private boolean toneTapSettled() {
+        return SystemClock.uptimeMillis() - toneChangedAt >= SustainedToneCard.TAP_GUARD_MS;
+    }
+
+    /**
+     * "調低放大": same effect as the user dragging "放大" down, so it is stored. Field,
+     * preference and CONTROLS change before the SeekBar, whose fromUser == false path
+     * never stores anything.
+     */
+    private boolean lowerGain() {
+        int old = SustainedToneCard.gainInEffect(gain, HearingService.CONTROLS.get().gainDb);
+        int lowered = SustainedToneCard.loweredGain(old);
+        if (lowered >= old) {
+            syncStoredControls(); // the button was out of date
+            refreshToneCard();
+            return false;
+        }
+        gain = lowered;
+        clearMigrationNote();
+        preferences.edit().putInt(ControlPreferences.KEY_GAIN, gain).apply();
+        updateControls();
+        gainSlider.setProgress(gain - GAIN_MIN);
+        updateSliderLabel(gainLabel, gainSlider, "放大", gain);
+        HearingService.TONE_CARD.onLowered(old, gain);
+        refreshToneCard();
+        return true;
+    }
+
+    /** The user changed "放大" with the slider or conservative mode. */
+    private void onGainChanged() {
+        HearingService.TONE_CARD.onGainChanged();
+        refreshToneCard();
+    }
+
+    /**
+     * After a card button was pressed: moves TalkBack and input focus only if the button
+     * held them. The caller reads both beforehand, because a hidden view loses its focus.
+     */
+    @SuppressLint("AccessibilityFocus")
+    private void moveFocus(View target, boolean accessibilityFocus, boolean inputFocus) {
+        target.post(() -> {
+            if (accessibilityFocus) {
+                target.performAccessibilityAction(
+                        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
+            }
+            if (inputFocus) target.requestFocus();
+        });
+    }
+
+    /** Shows the service's state. Waits while a finger is down so that nothing moves under it. */
+    private void refreshToneCard() {
+        if (touching) return;
+        SustainedToneCard.View next = HearingService.TONE_CARD.current();
+        if (next == null && toneShown == null) return;
+        keepScrollPosition();
+        if (next != toneShown) toneChangedAt = SystemClock.uptimeMillis();
+        toneShown = next;
+        if (next == null) {
+            toneCard.setVisibility(View.GONE);
+            return;
+        }
+        setIfChanged(toneFirst, SustainedToneCard.firstText(next));
+        setIfChanged(toneSecond, SustainedToneCard.secondText(next, gain));
+        toneLast.setVisibility(next.last ? View.VISIBLE : View.GONE);
+        String lower = SustainedToneCard.lowerButton(next, gain);
+        if (lower != null) setIfChanged(toneLower, lower);
+        toneLower.setVisibility(lower != null ? View.VISIBLE : View.GONE);
+        toneCard.setVisibility(View.VISIBLE);
+    }
+
+    private static void setIfChanged(TextView view, String value) {
+        if (!value.contentEquals(view.getText())) view.setText(value);
+    }
+
+    /** If the card lies entirely above the visible part, what the user reads must not move. */
+    private void keepScrollPosition() {
+        int oldTop = belowToneCard.getTop();
+        int oldScroll = scroll.getScrollY();
+        if (!scroll.isLaidOut() || oldTop > oldScroll) return;
+        scroll.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                scroll.getViewTreeObserver().removeOnPreDrawListener(this);
+                int moved = belowToneCard.getTop() - oldTop;
+                // Absolute: hiding may already have clamped the scroll position.
+                if (moved != 0) scroll.scrollTo(0, oldScroll + moved);
+                return true;
+            }
+        });
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) touching = true;
+        boolean handled = super.dispatchTouchEvent(event);
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            touching = false;
+            // Posted, so the click of this touch is delivered before anything moves.
+            scroll.post(this::refreshToneCard);
+        }
+        return handled;
+    }
+
     private void startHearing() {
         if (!HearingService.starting) return;
         try {
@@ -632,10 +887,12 @@ public final class MainActivity extends Activity {
         // API 26–32 has no non-exported flag; the receiver only triggers local refresh.
         else registerReceiver(receiver, filter);
         registered = true;
+        syncStoredControls();
         refresh();
     }
 
     @Override protected void onStop() {
+        touching = false;
         // Spec §3.4: leaving the screen dismisses N4, equivalent to "保持開啟".
         hideConservativeConfirm();
         if (registered) {
@@ -661,6 +918,7 @@ public final class MainActivity extends Activity {
         if (!buttonText.contentEquals(toggle.getText())) toggle.setText(buttonText);
         toggle.setEnabled(!HearingService.stopping);
         refreshNoiseSuppressionStatus();
+        refreshToneCard();
     }
 
     private void setStatusText(String value) {
