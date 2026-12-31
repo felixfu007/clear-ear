@@ -65,6 +65,12 @@ jobs:
           javac -encoding UTF-8 -d build/test-classes-session app/src/main/java/com/clearear/SessionGainState.java app/src/main/java/com/clearear/ControlLimits.java app/src/main/java/com/clearear/AudioProcessor.java tests/com/clearear/SessionGainStateTest.java
           java -cp build/test-classes-session com.clearear.SessionGainStateTest
 
+      - name: 麥克風占用偵測測試（MicSilenceGuard）
+        run: |
+          mkdir -p build/test-classes-mic
+          javac -encoding UTF-8 -d build/test-classes-mic app/src/main/java/com/clearear/MicSilenceGuard.java app/src/main/java/com/clearear/AudioCleanup.java app/src/main/java/com/clearear/StopMessages.java app/src/main/java/com/clearear/NoiseSuppressorController.java tests/com/clearear/MicSilenceGuardTest.java
+          java -cp build/test-classes-mic com.clearear.MicSilenceGuardTest
+
       # 放在所有測試之後：任何測試失敗就不提供安裝檔。
       # 測試版、非正式簽章；公開倉庫中任何登入 GitHub 的人都能下載
       # （使用者裁決 2026-12-28，見 docs/release/release-checklist.md 開頭）。
