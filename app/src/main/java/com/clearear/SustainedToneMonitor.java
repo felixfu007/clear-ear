@@ -49,9 +49,10 @@ final class SustainedToneMonitor {
     /**
      * Long timer: a pause is a fall by this much at the microphone lasting LONG_PAUSE_SECONDS.
      * Two T3 alarms always leave a pause of about 0.5 s every 4 s. At RT60 2 s (30 dB/s)
-     * the tail is 6 dB down after 0.2 s, which leaves 0.3 s.
+     * the tail is 5 dB down after 0.17 s, which leaves 0.33 s. 6 dB let 1 of about 2000
+     * simulated alarm scenarios through; a smaller fall delays more howls under speech.
      */
-    static final float LONG_DROP_DB = 6f;
+    static final float LONG_DROP_DB = 5f;
     static final float LONG_PAUSE_SECONDS = 0.25f;
     /**
      * Share of the band power in the peak. Above 0.5 nothing else can be as strong;

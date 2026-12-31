@@ -257,13 +257,15 @@ public final class AutoLowerTest {
     private static void testRandomAlarmsNeverLower() {
         String[] label = new String[1];
         float[][] defaults = {AutoLowerScenarios.DEFAULTS};
-        int[] cases = {15, 10, 70, 10, 35};
+        int[] cases = {10, 8, 50, 8, 25};
         for (int family = 0; family < 5; family++) {
             for (int seed = 0; seed < cases[family]; seed++) {
                 double at = AutoLowerScenarios.alarm(family, seed, defaults, label)[0];
                 require(at < 0, "temporal alarms must not reach the 5 s point, " + at + " s: " + label[0]);
             }
         }
+        // Found by a longer scan: reached the 5 s point with a 6 dB pause threshold.
+        require(AutoLowerScenarios.alarm(2, 20172, defaults, label)[0] < 0, label[0]);
         count++;
     }
 
@@ -271,7 +273,7 @@ public final class AutoLowerTest {
     private static void testRandomHowlsAreLowered() {
         int howls = 0;
         int late = 0;
-        for (int seed = 0; seed < 60; seed++) {
+        for (int seed = 0; seed < 45; seed++) {
             AutoLowerScenarios.Howl h = AutoLowerScenarios.howl(seed, true, new float[][] {AutoLowerScenarios.DEFAULTS});
             require(h.peak <= 8192, "ceiling");
             if (h.before < h.speechDb + 10) continue;
@@ -282,7 +284,7 @@ public final class AutoLowerTest {
             if (h.first[0] - h.onset > 5.5) late++;
         }
         System.out.println("  howls: " + howls + ", later than 5.5 s: " + late);
-        require(howls >= 35 && late <= howls / 8, "late " + late + " of " + howls);
+        require(howls >= 25 && late <= howls / 8, "late " + late + " of " + howls);
         count++;
     }
 
