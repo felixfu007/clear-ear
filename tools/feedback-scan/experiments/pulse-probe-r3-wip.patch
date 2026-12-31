@@ -1,8 +1,8 @@
 WIP (backlog #13, round 3) - NOT product code, NOT accepted. Diff against AudioProcessor.java at 1cb534d; supersedes pulse-probe-r2-wip.patch.
-Stage 1: GX=1 is the default; an undecided first match is carried to the next probe of the same tone (CY=1) because -6 dB quenches weak howls before the second pulse. masked still worse (227 s), under work.
+Stage 1: GX=1 is the default; an undecided first match is carried ONCE to the next probe of the same tone (CY=1) because -6 dB quenches weak howls before the second pulse.
 --- a/AudioProcessor.java
 +++ b/AudioProcessor.java
-@@ -258,6 +258,179 @@
+@@ -258,6 +258,181 @@
       */
      static final float FREQ_PRESENCE_ESCAPE = 0.85f;
      static final float FREQ_PRESENCE_TAU_SECONDS = 0.4f;
@@ -135,7 +135,9 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
 +        if (any) { carryBin = trackBin; carryAt = clock; } else carryBin = -1;
 +    }
 +    private void carryLoad() {
-+        if (CY == 0 || carryBin < 0 || Math.abs(trackBin - carryBin) > LOCK_BIN_TOLERANCE || clock - carryAt > CYS * sampleRate) return;
++        int from = carryBin;
++        carryBin = -1; // used once: a confirmation always needs one match of its own probe and one of the previous
++        if (CY == 0 || from < 0 || Math.abs(trackBin - from) > LOCK_BIN_TOLERANCE || clock - carryAt > CYS * sampleRate) return;
 +        for (int k = 1; k <= maxLagFrames; k++) if (carryLag[k]) hits[k] = 1;
 +        carryUsed++;
 +    }
@@ -182,7 +184,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
  
      /**
       * Immutable control snapshot published by the UI. Values are stored as given;
-@@ -520,7 +693,7 @@
+@@ -520,7 +695,7 @@
                  (STOP_PERSISTENT_SECONDS + LOOP_ALLOWANCE_SECONDS) * (double) sampleRate);
          repeatWindowSamples = Math.round(STOP_REPEAT_WINDOW_SECONDS * (double) sampleRate);
          reprobeSamples = Math.round(REPROBE_SECONDS * (double) sampleRate);
@@ -191,7 +193,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
          histBin = new int[histFrames];
          histPeak = new float[histFrames];
          histMean = new float[histFrames];
-@@ -698,7 +871,8 @@
+@@ -698,7 +873,8 @@
              mutedSamples++; // multiplier below 1 (ramps included): C4-a counts these
              mutedThisFrame++;
          }
@@ -201,7 +203,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
      }
  
      private static final float COMPRESSOR_THRESHOLD = 0.1259f;
-@@ -737,7 +911,7 @@
+@@ -737,7 +913,7 @@
          for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
              if (memBin[i] < 0) continue;
              boolean present = candidate && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE;
@@ -210,7 +212,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
              if (present) {
                  memLastSeen[i] = clock;
                  memMisses[i] = 0;
-@@ -748,6 +922,13 @@
+@@ -748,6 +924,13 @@
                  memBin[i] = -1;
              }
          }
@@ -224,7 +226,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
          switch (feedbackState) {
              case FEEDBACK_IDLE:
                  if (judged && armedBin >= 0 && Math.abs(bin - armedBin) <= LOCK_BIN_TOLERANCE
-@@ -790,6 +971,13 @@
+@@ -790,6 +973,13 @@
                      reprobeBin = -1;
                      reprobeFailures = 0;
                  }
@@ -238,7 +240,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
                  if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)
                          && rememberedQuiet(d, bin)) {
                      // Frequency memory: a new onset of a recently external frequency that is
-@@ -797,6 +985,7 @@
+@@ -797,6 +987,7 @@
                      memorySuppressed++;
                      break;
                  }
@@ -246,7 +248,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
                  if (judged && (lockBin < 0 || Math.abs(bin - lockBin) > LOCK_BIN_TOLERANCE)) {
                      boolean reprobe = reprobeBin >= 0 && Math.abs(bin - reprobeBin) <= LOCK_BIN_TOLERANCE;
                      if (!reprobe) {
-@@ -821,9 +1010,11 @@
+@@ -821,9 +1012,11 @@
                      setDuckFloor(probeDeep ? DUCK_REPROBE_GAIN : (float) Math.pow(10, -firstProbeDepthDb / 20));
                      duckDown = true;
                      probeCount++;
@@ -258,7 +260,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
                  // DOWN stage. In a feedback loop L(t) = L(t - D) + loop gain, so at lag j = D
                  // the loop-difference e_j[s] = L[s] - L[s - j] is smooth (multi-mode beating
                  // has period D and cancels) and drops by the duck depth exactly at s = j.
-@@ -914,8 +1105,13 @@
+@@ -914,8 +1107,13 @@
                          if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(d, trackBin)
                                  && preWindowSteady(trackBin, frameIndex, (int) loopDelay)) {
                              startVerification(STOP_PERSISTENT, (int) loopDelay, false);
@@ -274,7 +276,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
                              // Self-modulated (or backed-off) tone: no stop; let the duck
                              // recover so an alarm stays audible.
                              probeDeep = false;
-@@ -985,6 +1181,7 @@
+@@ -985,6 +1183,7 @@
      private boolean rememberedQuiet(FeedbackDetector d, int bin) {
          for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
              if (memBin[i] >= 0 && Math.abs(bin - memBin[i]) <= LOCK_BIN_TOLERANCE) {
@@ -282,7 +284,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
                  if (memPresence[i] >= FREQ_PRESENCE_ESCAPE) return false;
                  float level = d.binLevelDb(bin);
                  if (!memOnset[i]) {
-@@ -993,7 +1190,8 @@
+@@ -993,7 +1192,8 @@
                      return true;
                  }
                  memOnsetMin[i] = Math.min(memOnsetMin[i], level);
@@ -292,7 +294,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
              }
          }
          return false;
-@@ -1025,7 +1223,7 @@
+@@ -1025,7 +1225,7 @@
                  }
                  if (memLastSeen[i] < memLastSeen[slot]) slot = i;
              }
@@ -301,7 +303,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
              memOnset[slot] = false;
          }
          memBin[slot] = bin;
-@@ -1035,7 +1233,7 @@
+@@ -1035,7 +1235,7 @@
      /** A confirmation on {@code bin}: it is feedback, so forget it as external. */
      private void forget(int bin) {
          for (int i = 0; i < FREQ_MEMORY_SLOTS; i++) {
@@ -310,7 +312,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
          }
      }
  
-@@ -1048,6 +1246,11 @@
+@@ -1048,6 +1248,11 @@
       * "external" and an S-a release also end here (same tone lock and back-off).
       */
      private void probeExternal() {
@@ -322,7 +324,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
          pendingMemBin = trackBin; // remembered only if it ends soon (beep-like), see IDLE
          feedbackState = FEEDBACK_IDLE;
          duckDown = false;
-@@ -1088,6 +1291,7 @@
+@@ -1088,6 +1293,7 @@
                  recomputeGainTarget();
              }
              boolean gone = armedTone && armedGone;
@@ -330,7 +332,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
              enterHold();
              if (verificationAllowed(trackBin, (int) loopDelay) && tonePresent(detector, trackBin)
                      && preWindowSteady(trackBin, probeStartFrame, (int) loopDelay)) {
-@@ -1103,10 +1307,15 @@
+@@ -1103,10 +1309,15 @@
          enterHold();
      }
  
@@ -348,7 +350,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
          confirmOlder = confirmNewer;
          confirmNewer = clock;
          eventCount++;
-@@ -1350,6 +1559,7 @@
+@@ -1350,6 +1561,7 @@
          armedGone = false;
          if (pendingEvent) {
              resolvePending(true);
@@ -356,7 +358,7 @@ Stage 1: GX=1 is the default; an undecided first match is carried to the next pr
          } else if (cancelPolicy == MUTE_CANCEL_RETRACT) {
              capDb = prevCapDb;
              capActive = prevCapActive;
-@@ -1561,7 +1771,7 @@
+@@ -1561,7 +1773,7 @@
  
      // Test views.
      float duckGain() {
